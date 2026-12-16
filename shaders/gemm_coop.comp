@@ -1,0 +1,76 @@
+#version 460
+// OFA matrix tier: C[M x N] = A[M x K] * B[K x N] through VK_KHR_cooperative_matrix,
+// which is how a shader reaches the card's matrix blocks (WMMA on Radeon, tensor cores on GeForce).
+//
+// Same memory layout as the other tiers (B transposed as Bt[N x K]). One workgroup is exactly
+// one subgroup and computes a tile of TM x TN hardware matrices of C. The hardware matrix
+// size (lM, lN, lK) is whatever the card reports and arrives as specialization constants.
+//
+// ACC_F32: accumulate in 32-bit floats; otherwise in 16-bit floats.
+// M must be a multiple of TM*lM, N of TN*lN, K of lK.
+
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+#ifndef TM
+#define TM 1
+#endif
+#ifndef TN
+#define TN 1
+#endif
+
+#ifdef ACC_F32
+#define ACC_T float32_t
+#else
+#define ACC_T float16_t
+#endif
+
+layout(constant_id = 0) const uint M = 1;
+layout(constant_id = 1) const uint N = 1;
+layout(constant_id = 2) const uint K = 1;
+layout(constant_id = 3) const uint lM = 16;
+layout(constant_id = 4) const uint lN = 16;
+layout(constant_id = 5) const uint lK = 16;
+layout(local_size_x_id = 6, local_size_y = 1, local_size_z = 1) in;  // = the subgroup size
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float16_t a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float16_t bt[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { ACC_T c[]; };
+
+void main() {
+    // every value below is the same for all invocations of the subgroup, as the extension requires
+    uint row0 = gl_WorkGroupID.y * (TM * lM);
+    uint col0 = gl_WorkGroupID.x * (TN * lN);
+
+    coopmat<ACC_T, gl_ScopeSubgroup, lM, lN, gl_MatrixUseAccumulator> acc[TM][TN];
+    for (uint i = 0u; i < TM; ++i) {
+        for (uint j = 0u; j < TN; ++j) {
+            acc[i][j] = coopmat<ACC_T, gl_ScopeSubgroup, lM, lN, gl_MatrixUseAccumulator>(ACC_T(0.0));
+        }
+    }
+
+    for (uint k = 0u; k < K; k += lK) {
+        coopmat<float16_t, gl_ScopeSubgroup, lM, lK, gl_MatrixUseA> ma[TM];
+        coopmat<float16_t, gl_ScopeSubgroup, lK, lN, gl_MatrixUseB> mb[TN];
+        for (uint i = 0u; i < TM; ++i) {
+            coopMatLoad(ma[i], a, (row0 + i * lM) * K + k, K, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint j = 0u; j < TN; ++j) {
+            // column c of this block of B is row (col0 + j*lN + c) of Bt
+            coopMatLoad(mb[j], bt, (col0 + j * lN) * K + k, K, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        for (uint i = 0u; i < TM; ++i) {
+            for (uint j = 0u; j < TN; ++j) {
+                acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+        }
+    }
+
+    for (uint i = 0u; i < TM; ++i) {
+        for (uint j = 0u; j < TN; ++j) {
+            coopMatStore(acc[i][j], c, (row0 + i * lM) * N + col0 + j * lN, N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

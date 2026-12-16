@@ -1,0 +1,15 @@
+[package]
+name = "ofa"
+version = "0.1.0"
+edition = "2024"
+description = "OFA (One For All): a GPU inference runtime on Vulkan Compute for any vendor's card"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/WorBHacker/OFA"
+readme = "README.md"
+
+[dependencies]
+ash = "0.38.0"
+
+[profile.release]
+opt-level = 3
+debug = 1

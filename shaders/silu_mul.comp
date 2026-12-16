@@ -1,0 +1,21 @@
+#version 460
+// The gated activation of the feed-forward block: gate = silu(gate) * up.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+
+layout(push_constant) uniform Push {
+    uint gate;
+    uint up;
+    uint n;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    float g = s[pc.gate + i];
+    s[pc.gate + i] = g / (1.0 + exp(-g)) * s[pc.up + i];
+}

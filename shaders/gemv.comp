@@ -1,0 +1,57 @@
+#version 460
+// One linear layer for one token: y = W * x (+ bias), one output row per invocation.
+// W is stored row by row in groups of four values; x is a vector in the state.
+// The result is stored in the state, added to the state (a residual connection) or stored
+// in the key/value cache.
+
+#ifdef STORE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#define STORE_VEC4 f16vec4
+#else
+#define STORE_VEC4 vec4
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights { STORE_VEC4 w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
+
+const uint HAS_BIAS = 1u;
+const uint ADD_TO_DST = 2u;
+const uint DST_IS_CACHE = 4u;
+
+layout(push_constant) uniform Push {
+    uint w4;      // first group of the matrix, in fours
+    uint x;       // input vector in the state
+    uint dst;
+    uint bias;    // offset in the parameter buffer
+    uint rows;
+    uint cols4;   // row length in fours
+    uint flags;
+} pc;
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= pc.rows) {
+        return;
+    }
+    uint row = pc.w4 + r * pc.cols4;
+    vec4 acc = vec4(0.0);  // four partial sums
+    for (uint c = 0u; c < pc.cols4; ++c) {
+        uint xo = pc.x + c * 4u;
+        acc += vec4(w[row + c]) * vec4(s[xo], s[xo + 1u], s[xo + 2u], s[xo + 3u]);
+    }
+    float y = acc.x + acc.y + acc.z + acc.w;
+    if ((pc.flags & HAS_BIAS) != 0u) {
+        y += params[pc.bias + r];
+    }
+    if ((pc.flags & DST_IS_CACHE) != 0u) {
+        cache[pc.dst + r] = y;
+    } else if ((pc.flags & ADD_TO_DST) != 0u) {
+        s[pc.dst + r] += y;
+    } else {
+        s[pc.dst + r] = y;
+    }
+}

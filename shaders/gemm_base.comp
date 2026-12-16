@@ -1,0 +1,58 @@
+#version 460
+// OFA base tier: C[M x N] = A[M x K] * B[K x N].
+//
+// B is kept transposed in memory as Bt[N x K], so every output is the dot product of two
+// contiguous rows. For a linear layer that is: A = activations (one row per token),
+// Bt = weights (one row per output), C = one row per token.
+//
+// Needs nothing beyond Vulkan 1.3: no matrix blocks, no integer dot product. With STORE_F16
+// the inputs are stored as 16-bit floats and widened on load; the arithmetic is 32-bit.
+//
+// K and N must be multiples of 4.
+
+#ifdef STORE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#define STORE_VEC4 f16vec4
+#else
+#define STORE_VEC4 vec4
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint M = 1;
+layout(constant_id = 1) const uint N = 1;
+layout(constant_id = 2) const uint K = 1;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { STORE_VEC4 a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { STORE_VEC4 bt[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float c[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.y;       // row of C
+    uint j = gl_GlobalInvocationID.x * 4u;  // first of four columns of C
+    if (i >= M || j >= N) {
+        return;
+    }
+    uint kq = K / 4u;
+    uint ao = i * kq;
+    uint bo = j * kq;
+
+    // four outputs per invocation; each keeps four partial sums to shorten the add chain
+    vec4 s0 = vec4(0.0);
+    vec4 s1 = vec4(0.0);
+    vec4 s2 = vec4(0.0);
+    vec4 s3 = vec4(0.0);
+    for (uint k = 0u; k < kq; ++k) {
+        vec4 av = vec4(a[ao + k]);
+        s0 += av * vec4(bt[bo + k]);
+        s1 += av * vec4(bt[bo + kq + k]);
+        s2 += av * vec4(bt[bo + 2u * kq + k]);
+        s3 += av * vec4(bt[bo + 3u * kq + k]);
+    }
+
+    uint co = i * N + j;
+    c[co] = s0.x + s0.y + s0.z + s0.w;
+    c[co + 1u] = s1.x + s1.y + s1.z + s1.w;
+    c[co + 2u] = s2.x + s2.y + s2.z + s2.w;
+    c[co + 3u] = s3.x + s3.y + s3.z + s3.w;
+}

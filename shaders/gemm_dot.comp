@@ -1,0 +1,49 @@
+#version 460
+// OFA dot tier: C[M x N] = A[M x K] * B[K x N] on signed 8-bit values, 32-bit result.
+//
+// Same memory layout as the base tier (B transposed as Bt[N x K]), but every 32-bit word
+// holds four signed 8-bit values and one packed dot product multiplies four pairs at once.
+// For cards with the integer dot product but no matrix blocks.
+//
+// K and N must be multiples of 4.
+
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint M = 1;
+layout(constant_id = 1) const uint N = 1;
+layout(constant_id = 2) const uint K = 1;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { int a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { int bt[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { int c[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.y;
+    uint j = gl_GlobalInvocationID.x * 4u;
+    if (i >= M || j >= N) {
+        return;
+    }
+    uint kq = K / 4u;
+    uint ao = i * kq;
+    uint bo = j * kq;
+
+    int s0 = 0;
+    int s1 = 0;
+    int s2 = 0;
+    int s3 = 0;
+    for (uint k = 0u; k < kq; ++k) {
+        int av = a[ao + k];
+        s0 += dotPacked4x8EXT(av, bt[bo + k]);
+        s1 += dotPacked4x8EXT(av, bt[bo + kq + k]);
+        s2 += dotPacked4x8EXT(av, bt[bo + 2u * kq + k]);
+        s3 += dotPacked4x8EXT(av, bt[bo + 3u * kq + k]);
+    }
+
+    uint co = i * N + j;
+    c[co] = s0;
+    c[co + 1u] = s1;
+    c[co + 2u] = s2;
+    c[co + 3u] = s3;
+}

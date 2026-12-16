@@ -1,0 +1,39 @@
+#version 460
+// RMS normalisation of one vector: dst = src / sqrt(mean(src^2) + eps) * weight.
+// One workgroup: every invocation sums a stripe of the squares, the stripes are added up after
+// a barrier, then every invocation writes its stripe of the result.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+
+layout(push_constant) uniform Push {
+    uint src;
+    uint dst;
+    uint weight;  // offset in the parameter buffer
+    uint n;
+    float eps;
+} pc;
+
+shared float partial[64];
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    float sum = 0.0;
+    for (uint i = id; i < pc.n; i += 64u) {
+        float v = s[pc.src + i];
+        sum += v * v;
+    }
+    partial[id] = sum;
+    barrier();  // every invocation has written its stripe; the shared values are visible from here on
+
+    float total = 0.0;
+    for (uint j = 0u; j < 64u; ++j) {
+        total += partial[j];
+    }
+    float scale = inversesqrt(total / float(pc.n) + pc.eps);
+    for (uint i = id; i < pc.n; i += 64u) {
+        s[pc.dst + i] = s[pc.src + i] * scale * params[pc.weight + i];
+    }
+}
