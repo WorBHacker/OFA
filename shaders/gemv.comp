@@ -1,15 +1,23 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// One linear layer for one token: y = W * x (+ bias), one output row per invocation.
-// W stays in the model file's compressed format and is unpacked block by block while it is
-// multiplied (formats.glsl). The result is stored in the state, added to the state (a residual
-// connection) or stored in the key/value cache.
+// One linear layer for one token: y = W * x (+ bias).
+//
+// W stays in the model file's compressed format (formats.glsl). A workgroup of 64 invocations
+// computes 64 / threads rows. The `threads` invocations of one row split it into parts and take
+// every threads-th part, so neighbouring invocations read neighbouring memory; their partial
+// sums are then added up in shared memory. Workgroups may be laid out in two dimensions when a
+// matrix has more rows than one dimension of a dispatch allows.
+//
+// The result is stored in the state, added to the state (a residual connection) or stored in
+// the key/value cache.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
 layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+// the same buffer read four values at a time (every vector in the state starts at a multiple of 4)
+layout(set = 0, binding = 2, std430) readonly buffer State4 { vec4 s4[]; };
 layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
 
 #include "formats.glsl"
@@ -19,33 +27,55 @@ const uint ADD_TO_DST = 2u;
 const uint DST_IS_CACHE = 4u;
 
 layout(push_constant) uniform Push {
-    uint mat;     // first word of the matrix
-    uint x;       // input vector in the state
+    uint mat;      // first word of the matrix
+    uint x;        // input vector in the state
     uint dst;
-    uint bias;    // offset in the parameter buffer
+    uint bias;     // offset in the parameter buffer
     uint rows;
-    uint blocks;  // blocks per row
+    uint blocks;   // blocks per row
     uint flags;
+    uint threads;  // invocations per row: a power of two, at most 64
 } pc;
 
+shared float partial[64];
+
 void main() {
-    uint r = gl_GlobalInvocationID.x;
-    if (r >= pc.rows) {
-        return;
+    uint id = gl_LocalInvocationIndex;
+    uint lane = id & (pc.threads - 1u);
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint r = group * (64u / pc.threads) + id / pc.threads;
+
+    float sum = 0.0;
+    if (r < pc.rows) {
+        uint row = pc.mat + r * pc.blocks * BLOCK_WORDS;
+        uint parts = pc.blocks * PARTS;
+        for (uint p = lane; p < parts; p += pc.threads) {
+            uint b = p / PARTS;
+            sum += part_dot(row + b * BLOCK_WORDS, p % PARTS, pc.x + b * BLOCK_ELEMS);
+        }
     }
-    uint row = pc.mat + r * pc.blocks * BLOCK_WORDS;
-    float y = 0.0;
-    for (uint b = 0u; b < pc.blocks; ++b) {
-        y += block_dot(row + b * BLOCK_WORDS, pc.x + b * BLOCK_ELEMS);
+
+    // every invocation reaches the barriers, including those past the last row
+    partial[id] = sum;
+    barrier();
+    for (uint stride = pc.threads >> 1; stride > 0u; stride >>= 1) {
+        if (lane < stride) {
+            partial[id] += partial[id + stride];
+        }
+        barrier();
     }
-    if ((pc.flags & HAS_BIAS) != 0u) {
-        y += params[pc.bias + r];
-    }
-    if ((pc.flags & DST_IS_CACHE) != 0u) {
-        cache[pc.dst + r] = y;
-    } else if ((pc.flags & ADD_TO_DST) != 0u) {
-        s[pc.dst + r] += y;
-    } else {
-        s[pc.dst + r] = y;
+
+    if (lane == 0u && r < pc.rows) {
+        float y = partial[id];
+        if ((pc.flags & HAS_BIAS) != 0u) {
+            y += params[pc.bias + r];
+        }
+        if ((pc.flags & DST_IS_CACHE) != 0u) {
+            cache[pc.dst + r] = y;
+        } else if ((pc.flags & ADD_TO_DST) != 0u) {
+            s[pc.dst + r] += y;
+        } else {
+            s[pc.dst + r] = y;
+        }
     }
 }

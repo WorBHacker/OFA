@@ -1,12 +1,14 @@
 #version 460
 // RMS normalisation of one vector: dst = src / sqrt(mean(src^2) + eps) * weight.
-// One workgroup: every invocation sums a stripe of the squares, the stripes are added up after
-// a barrier, then every invocation writes its stripe of the result.
+// One workgroup of 128 invocations (the most every Vulkan device is guaranteed to run): each sums
+// the squares of its share, four values per read; the shares are added up in shared memory by
+// halving; then every invocation writes its share of the result.
+// n, src, dst and weight must be multiples of 4, and dst must not overlap src.
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
-layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Params4 { vec4 params4[]; };
+layout(set = 0, binding = 2, std430) buffer State4 { vec4 s4[]; };
 
 layout(push_constant) uniform Push {
     uint src;
@@ -16,24 +18,29 @@ layout(push_constant) uniform Push {
     float eps;
 } pc;
 
-shared float partial[64];
+shared float partial[128];
 
 void main() {
     uint id = gl_LocalInvocationIndex;
+    uint n4 = pc.n >> 2;
+    uint src4 = pc.src >> 2;
     float sum = 0.0;
-    for (uint i = id; i < pc.n; i += 64u) {
-        float v = s[pc.src + i];
-        sum += v * v;
+    for (uint i = id; i < n4; i += 128u) {
+        vec4 v = s4[src4 + i];
+        sum += dot(v, v);
     }
     partial[id] = sum;
-    barrier();  // every invocation has written its stripe; the shared values are visible from here on
-
-    float total = 0.0;
-    for (uint j = 0u; j < 64u; ++j) {
-        total += partial[j];
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1) {
+        if (id < stride) {
+            partial[id] += partial[id + stride];
+        }
+        barrier();
     }
-    float scale = inversesqrt(total / float(pc.n) + pc.eps);
-    for (uint i = id; i < pc.n; i += 64u) {
-        s[pc.dst + i] = s[pc.src + i] * scale * params[pc.weight + i];
+    float scale = inversesqrt(partial[0] / float(pc.n) + pc.eps);
+    uint dst4 = pc.dst >> 2;
+    uint w4 = pc.weight >> 2;
+    for (uint i = id; i < n4; i += 128u) {
+        s4[dst4 + i] = s4[src4 + i] * scale * params4[w4 + i];
     }
 }

@@ -12,12 +12,19 @@ fn half(bytes: &[u8]) -> f32 {
 }
 
 pub fn dequantize(ty: TensorType, data: &[u8], elements: usize) -> Res<Vec<f32>> {
+    let mut out = vec![0f32; elements];
+    dequantize_into(ty, data, &mut out)?;
+    Ok(out)
+}
+
+/// Unpacks `data` into `out`; `out.len()` is the number of values.
+pub fn dequantize_into(ty: TensorType, data: &[u8], out: &mut [f32]) -> Res<()> {
+    let elements = out.len();
     let (per_block, block_bytes) = ty.block().ok_or_else(|| format!("type {} is not supported yet", ty.name()))?;
     let (per_block, block_bytes) = (per_block as usize, block_bytes as usize);
     if elements % per_block != 0 || data.len() != elements / per_block * block_bytes {
         return Err(format!("{} data has the wrong size for {elements} elements", ty.name()));
     }
-    let mut out = vec![0f32; elements];
     let blocks = data.chunks_exact(block_bytes).zip(out.chunks_exact_mut(per_block));
     match ty {
         TensorType::F32 => {
@@ -114,7 +121,7 @@ pub fn dequantize(ty: TensorType, data: &[u8], elements: usize) -> Res<Vec<f32>>
             return Err(format!("type {} is not supported yet", ty.name()));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The 6-bit scale and min of sub-block `j` of a Q4_K block (ggml: get_scale_min_k4).

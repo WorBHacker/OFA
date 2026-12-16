@@ -24,21 +24,24 @@ pub struct Layout {
     pub elems: u32,
     /// 32-bit words per block on the device.
     pub words: u32,
+    /// Parts one block splits into, so that several invocations can share a row
+    /// (PARTS in shaders/formats.glsl).
+    pub parts: u32,
 }
 
 /// The device layout of a tensor type; None for a type the shaders cannot read yet.
 pub fn layout(ty: TensorType) -> Option<Layout> {
-    let (elems, words) = match ty {
-        TensorType::F32 => (4, 4),
-        TensorType::F16 => (4, 2),
-        TensorType::Q4_0 => (32, 5),
-        TensorType::Q5_0 => (32, 6),
-        TensorType::Q8_0 => (32, 9),
-        TensorType::Q4K => (256, 36),
-        TensorType::Q6K => (256, 53),
+    let (elems, words, parts) = match ty {
+        TensorType::F32 => (4, 4, 1),
+        TensorType::F16 => (4, 2, 1),
+        TensorType::Q4_0 => (32, 5, 1),
+        TensorType::Q5_0 => (32, 6, 1),
+        TensorType::Q8_0 => (32, 9, 1),
+        TensorType::Q4K => (256, 36, 4),
+        TensorType::Q6K => (256, 53, 4),
         TensorType::Q5K | TensorType::Other(_) => return None,
     };
-    Some(Layout { elems, words })
+    Some(Layout { elems, words, parts })
 }
 
 fn word(bytes: &[u8]) -> u32 {

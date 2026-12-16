@@ -32,26 +32,28 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// out = m * x (+ bias). Large matrices are split over the processor's cores.
+/// out = m * x (+ bias). Each row is unpacked from the compressed weights just before it is
+/// used. Large matrices are split over the processor's cores.
 pub fn gemv(m: &Mat, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
     debug_assert!(x.len() == m.cols && out.len() == m.rows);
-    let row = |r: usize| dot(&m.data[r * m.cols..(r + 1) * m.cols], x) + bias.map_or(0.0, |b| b[r]);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
-    if threads < 2 || m.rows * m.cols < 2_000_000 {
-        for (r, o) in out.iter_mut().enumerate() {
-            *o = row(r);
+    let rows_from = |first: usize, part: &mut [f32]| {
+        let mut row = vec![0f32; m.cols];
+        for (i, o) in part.iter_mut().enumerate() {
+            let r = first + i;
+            m.row(r, &mut row);
+            *o = dot(&row, x) + bias.map_or(0.0, |b| b[r]);
         }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32);
+    if threads < 2 || m.rows * m.cols < 1_000_000 {
+        rows_from(0, out);
         return;
     }
     let per_thread = m.rows.div_ceil(threads);
     std::thread::scope(|scope| {
         for (chunk, part) in out.chunks_mut(per_thread).enumerate() {
-            let row = &row;
-            scope.spawn(move || {
-                for (r, o) in part.iter_mut().enumerate() {
-                    *o = row(chunk * per_thread + r);
-                }
-            });
+            let rows_from = &rows_from;
+            scope.spawn(move || rows_from(chunk * per_thread, part));
         }
     });
 }
@@ -115,7 +117,8 @@ impl<'a> CpuEngine<'a> {
         let group = cfg.n_head / cfg.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let mut x = self.w.tok_embd.data[token as usize * e..(token as usize + 1) * e].to_vec();
+        let mut x = vec![0f32; e];
+        self.w.tok_embd.row(token as usize, &mut x);
         let mut h = vec![0f32; e];
         let mut q = vec![0f32; e];
         let mut k = vec![0f32; kv];
@@ -214,13 +217,14 @@ mod tests {
     #[test]
     fn gemv_threaded_matches_simple() {
         let (rows, cols) = (3000, 800); // large enough to take the threaded path
-        let m = Mat { rows, cols, data: (0..rows * cols).map(|i| ((i * 7 % 13) as f32) - 6.0).collect() };
+        let data: Vec<f32> = (0..rows * cols).map(|i| ((i * 7 % 13) as f32) - 6.0).collect();
+        let m = Mat::from_f32(rows, cols, &data);
         let x: Vec<f32> = (0..cols).map(|i| ((i % 5) as f32) - 2.0).collect();
         let bias: Vec<f32> = (0..rows).map(|i| i as f32).collect();
         let mut out = vec![0f32; rows];
         gemv(&m, &x, Some(&bias), &mut out);
         for r in [0, 1, 1499, 2999] {
-            let expect = dot(&m.data[r * cols..(r + 1) * cols], &x) + bias[r];
+            let expect = dot(&data[r * cols..(r + 1) * cols], &x) + bias[r];
             assert_eq!(out[r], expect);
         }
     }

@@ -462,30 +462,53 @@ pub struct Device {
     memory: vk::PhysicalDeviceMemoryProperties,
 }
 
+/// Where a buffer's memory should be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The card's own memory: fastest for shaders, not visible to the processor.
+    Card,
+    /// System memory the processor writes and the card reads (write-combined is fine).
+    Upload,
+    /// System memory the card writes and the processor reads: cached if at all possible,
+    /// because reading uncached memory from the processor is very slow.
+    Readback,
+}
+
 impl Device {
-    fn memory_type(&self, allowed: u32, want: vk::MemoryPropertyFlags, avoid: vk::MemoryPropertyFlags) -> Option<u32> {
+    /// The first memory type with all of `want`, trying in turn: with `prefer` and none of
+    /// `avoid`, with `prefer`, without `avoid`, and finally with just `want`.
+    fn memory_type(
+        &self,
+        allowed: u32,
+        want: vk::MemoryPropertyFlags,
+        prefer: vk::MemoryPropertyFlags,
+        avoid: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
         let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
-        let fits = |i: usize| allowed & (1 << i) != 0 && types[i].property_flags.contains(want);
-        (0..types.len())
-            .find(|&i| fits(i) && !types[i].property_flags.intersects(avoid))
-            .or_else(|| (0..types.len()).find(|&i| fits(i)))
+        let has = |i: usize, flags: vk::MemoryPropertyFlags| allowed & (1 << i) != 0 && types[i].property_flags.contains(flags);
+        let clean = |i: usize| !types[i].property_flags.intersects(avoid);
+        let n = types.len();
+        (0..n)
+            .find(|&i| has(i, want | prefer) && clean(i))
+            .or_else(|| (0..n).find(|&i| has(i, want | prefer)))
+            .or_else(|| (0..n).find(|&i| has(i, want) && clean(i)))
+            .or_else(|| (0..n).find(|&i| has(i, want)))
             .map(|i| i as u32)
     }
 
-    fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, on_card: bool) -> Res<Buffer> {
+    fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, place: Place) -> Res<Buffer> {
         let create = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buf = vkerr(unsafe { self.dev.create_buffer(&create, None) }, "create buffer")?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
-        let (want, avoid) = if on_card {
-            (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE)
-        } else {
-            (
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                vk::MemoryPropertyFlags::empty(),
-            )
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let none = vk::MemoryPropertyFlags::empty();
+        let (want, prefer, avoid) = match place {
+            Place::Card => (vk::MemoryPropertyFlags::DEVICE_LOCAL, none, vk::MemoryPropertyFlags::HOST_VISIBLE),
+            Place::Upload => (host, none, none),
+            Place::Readback => (host, vk::MemoryPropertyFlags::HOST_CACHED, none),
         };
         let type_index = self
-            .memory_type(req.memory_type_bits, want, avoid)
+            .memory_type(req.memory_type_bits, want, prefer, avoid)
             .ok_or_else(|| "no suitable memory type for a buffer".to_string())?;
         let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(type_index);
         let mem = match unsafe { self.dev.allocate_memory(&alloc, None) } {
@@ -506,17 +529,19 @@ impl Device {
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST,
-            true,
+            Place::Card,
         )
     }
 
-    /// A buffer in system memory that the processor can read and write directly.
-    pub fn host_buffer(&self, size: u64) -> Res<Buffer> {
-        self.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false)
+    /// A buffer in system memory that the processor writes and the card copies from.
+    fn upload_buffer(&self, size: u64) -> Res<Buffer> {
+        self.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC, Place::Upload)
     }
 
-    fn staging(&self, size: u64) -> Res<Buffer> {
-        self.host_buffer(size)
+    /// A buffer in system memory that the card copies into and the processor reads, in cached
+    /// memory where the card offers it.
+    pub fn readback_buffer(&self, size: u64) -> Res<Buffer> {
+        self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, Place::Readback)
     }
 
     /// Maps a host buffer for as long as it lives. The pointer is valid for `buffer.size` bytes.
@@ -577,7 +602,7 @@ impl Device {
         if offset.checked_add(size).is_none_or(|end| end > target.size) {
             return Err("upload does not fit in the buffer".into());
         }
-        let stage = self.staging(size)?;
+        let stage = self.upload_buffer(size)?;
         let result = (|| {
             unsafe {
                 let ptr = vkerr(self.dev.map_memory(stage.mem, 0, size, vk::MemoryMapFlags::empty()), "map memory")?;
@@ -605,7 +630,7 @@ impl Device {
 
     pub fn download(&self, source: &Buffer) -> Res<Vec<u8>> {
         let size = source.size;
-        let stage = self.staging(size)?;
+        let stage = self.readback_buffer(size)?;
         let result = (|| {
             let region = [vk::BufferCopy::default().size(size)];
             self.submit(|cb| unsafe { self.dev.cmd_copy_buffer(cb, source.buf, stage.buf, &region) })?;

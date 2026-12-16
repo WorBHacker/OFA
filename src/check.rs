@@ -1,11 +1,16 @@
 //! `ofa check`: the weight-reading shaders against the processor, format by format.
 //!
-//! For every weight format a small matrix of random but valid file-format blocks is packed and
+//! For every weight format a matrix of random but valid file-format blocks is packed and
 //! uploaded, then the GPU multiplies it by a random vector and unpacks one of its rows. Both
-//! results are compared with the processor's unpacking of the same bytes. This tests packing
-//! and every shader variant on a device without needing a model that happens to use them all.
+//! results are compared with the processor's unpacking of the same bytes. Several matrix shapes
+//! are tried, each with every number of invocations per row the engine's tuner may pick,
+//! because the matrix-times-vector shader splits rows and lays its workgroups out differently
+//! for each. This tests packing and every shader variant on a device without needing a model
+//! that happens to use them all.
 
-use crate::engine::{DST_IS_CACHE, HAS_BIAS, embed_shader, gemv_shader};
+use crate::engine::{
+    DST_IS_CACHE, GEMV_THREAD_CHOICES, HAS_BIAS, MAX_GROUPS_X, embed_shader, gemv_groups, gemv_max_threads, gemv_shader,
+};
 use crate::gguf::TensorType;
 use crate::gpu::{Device, Gpu, Res};
 use crate::half::f32_to_f16;
@@ -22,15 +27,20 @@ const FORMATS: [TensorType; 7] = [
     TensorType::Q6K,
 ];
 
-const ROWS: usize = 37;
-const COLS: usize = 512;
-const EMBED_ROW: usize = 5;
+/// A matrix shape to try, and the largest number of workgroups in the first dimension of the
+/// dispatch: a small value forces the two-dimensional layout without a huge matrix.
+struct Shape {
+    rows: usize,
+    cols: usize,
+    max_groups_x: u32,
+    what: &'static str,
+}
 
-// places in the state buffer
-const X: usize = 0;
-const Y: usize = 1024;
-const ROW_OUT: usize = 2048;
-const STATE_LEN: usize = 4096;
+const SHAPES: [Shape; 3] = [
+    Shape { rows: 37, cols: 512, max_groups_x: MAX_GROUPS_X, what: "short rows" },
+    Shape { rows: 6, cols: 4864, max_groups_x: MAX_GROUPS_X, what: "long rows" },
+    Shape { rows: 37, cols: 512, max_groups_x: 3, what: "2-D grid" },
+];
 
 struct Rng(u64);
 
@@ -94,28 +104,35 @@ fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
-/// (largest error of the product relative to its magnitude, largest relative error of the unpacked row)
-fn check_format(dev: &Device, ty: TensorType, rng: &mut Rng) -> Res<(f64, f64)> {
+/// Largest error of the product relative to its magnitude, and largest relative error of the
+/// unpacked row, with `threads` invocations per row.
+fn check_format(dev: &Device, ty: TensorType, shape: &Shape, threads: u32, rng: &mut Rng) -> Res<(f64, f64)> {
+    let (rows, cols) = (shape.rows, shape.cols);
     let layout = pack::layout(ty).ok_or("no device layout")?;
-    let raw = random_raw(ty, ROWS * COLS, rng);
-    let expect = dequantize(ty, &raw, ROWS * COLS)?;
-    let packed = pack::pack(ty, &raw, ROWS * COLS)?;
-    let x: Vec<f32> = (0..COLS).map(|_| rng.unit()).collect();
-    let bias: Vec<f32> = (0..ROWS).map(|_| rng.unit()).collect();
+    let raw = random_raw(ty, rows * cols, rng);
+    let expect = dequantize(ty, &raw, rows * cols)?;
+    let packed = pack::pack(ty, &raw, rows * cols)?;
+    let x: Vec<f32> = (0..cols).map(|_| rng.unit()).collect();
+    let bias: Vec<f32> = (0..rows).map(|_| rng.unit()).collect();
+    let embed_row = 5.min(rows - 1);
+
+    // the state holds the input, the product and the unpacked row, one after the other
+    let (x_at, y_at, row_at) = (0, cols, cols + rows);
+    let state_len = cols + rows + cols;
 
     let weights = dev.card_buffer(packed.len() as u64 * 4)?;
-    let params = dev.card_buffer(ROWS as u64 * 4)?;
-    let state = dev.card_buffer(STATE_LEN as u64 * 4)?;
-    let cache = dev.card_buffer(ROWS as u64 * 4)?;
+    let params = dev.card_buffer(rows as u64 * 4)?;
+    let state = dev.card_buffer(state_len as u64 * 4)?;
+    let cache = dev.card_buffer(rows as u64 * 4)?;
     let result = (|| {
         dev.upload_words(&weights, 0, &packed)?;
         dev.upload(&params, float_bytes(&bias))?;
-        let mut initial = vec![f32::NAN; STATE_LEN]; // anything the shaders fail to write stays NaN
-        initial[X..X + COLS].copy_from_slice(&x);
+        let mut initial = vec![f32::NAN; state_len]; // anything the shaders fail to write stays NaN
+        initial[x_at..x_at + cols].copy_from_slice(&x);
         dev.upload(&state, float_bytes(&initial))?;
-        dev.upload(&cache, float_bytes(&vec![f32::NAN; ROWS]))?;
+        dev.upload(&cache, float_bytes(&vec![f32::NAN; rows]))?;
 
-        let gemv = dev.pipeline(gemv_shader(ty).ok_or("no shader")?, &[], 4, None, 28, 1)?;
+        let gemv = dev.pipeline(gemv_shader(ty).ok_or("no shader")?, &[], 4, None, 32, 1)?;
         let embed = match dev.pipeline(embed_shader(ty).ok_or("no shader")?, &[], 4, None, 12, 1) {
             Ok(pipeline) => pipeline,
             Err(e) => {
@@ -126,14 +143,16 @@ fn check_format(dev: &Device, ty: TensorType, rng: &mut Rng) -> Res<(f64, f64)> 
         for pipeline in [&gemv, &embed] {
             dev.bind(pipeline, 0, &[&weights, &params, &state, &cache]);
         }
-        let blocks = (COLS as u32) / layout.elems;
-        let ran = dev.record(|r| {
-            let groups = ((ROWS as u32).div_ceil(64), 1, 1);
+        let blocks = cols as u32 / layout.elems;
+        let groups = gemv_groups(rows as u32, threads, shape.max_groups_x);
+        let (r, b) = (rows as u32, blocks);
+        let ran = dev.record(|rec| {
             // plain product into the state, and the same product plus a bias into the cache
-            r.dispatch(&gemv, 0, &words(&[0, X as u32, Y as u32, 0, ROWS as u32, blocks, 0]), groups);
-            r.dispatch(&gemv, 0, &words(&[0, X as u32, 0, 0, ROWS as u32, blocks, HAS_BIAS | DST_IS_CACHE]), groups);
-            let row = EMBED_ROW as u32 * blocks * layout.words;
-            r.dispatch(&embed, 0, &words(&[row, ROW_OUT as u32, COLS as u32]), ((COLS as u32).div_ceil(64), 1, 1));
+            rec.dispatch(&gemv, 0, &words(&[0, x_at as u32, y_at as u32, 0, r, b, 0, threads]), groups);
+            rec.dispatch(&gemv, 0, &words(&[0, x_at as u32, 0, 0, r, b, HAS_BIAS | DST_IS_CACHE, threads]), groups);
+            let first = embed_row as u32 * blocks * layout.words;
+            let push = words(&[first, row_at as u32, cols as u32]);
+            rec.dispatch(&embed, 0, &push, ((cols as u32).div_ceil(64), 1, 1));
         });
         dev.destroy(gemv);
         dev.destroy(embed);
@@ -146,23 +165,23 @@ fn check_format(dev: &Device, ty: TensorType, rng: &mut Rng) -> Res<(f64, f64)> 
     let (state_out, cache_out) = result?;
 
     let mut product_error = 0f64;
-    for r in 0..ROWS {
-        let row = &expect[r * COLS..(r + 1) * COLS];
+    for r in 0..rows {
+        let row = &expect[r * cols..(r + 1) * cols];
         let (mut sum, mut magnitude) = (0f64, 0f64);
         for (wv, xv) in row.iter().zip(&x) {
             let product = *wv as f64 * *xv as f64;
             sum += product;
             magnitude += product.abs();
         }
-        for (got, want) in [(state_out[Y + r] as f64, sum), (cache_out[r] as f64, sum + bias[r] as f64)] {
+        for (got, want) in [(state_out[y_at + r] as f64, sum), (cache_out[r] as f64, sum + bias[r] as f64)] {
             let error = (got - want).abs() / magnitude.max(1e-30);
             product_error = if error.is_finite() { product_error.max(error) } else { f64::INFINITY };
         }
     }
     let mut row_error = 0f64;
-    for c in 0..COLS {
-        let want = expect[EMBED_ROW * COLS + c] as f64;
-        let error = (state_out[ROW_OUT + c] as f64 - want).abs() / (want.abs() + 1e-6);
+    for c in 0..cols {
+        let want = expect[embed_row * cols + c] as f64;
+        let error = (state_out[row_at + c] as f64 - want).abs() / (want.abs() + 1e-6);
         row_error = if error.is_finite() { row_error.max(error) } else { f64::INFINITY };
     }
     Ok((product_error, row_error))
@@ -191,19 +210,48 @@ pub fn run(gpu: &Gpu, only: Option<usize>) -> Res<()> {
         };
         ran += 1;
         let mut rng = Rng(0x0123_4567_89AB_CDEF);
-        println!("  {:<6} {:>16} {:>16}  result", "format", "product error", "row error");
+        println!("  {:<6} {:<12} {:>13} {:>9} {:>15} {:>12}  result", "format", "shape", "rows x cols", "threads", "product error", "row error");
         for ty in FORMATS {
-            match check_format(&dev, ty, &mut rng) {
-                Ok((product, row)) => {
-                    let pass = product <= 1e-5 && row <= 1e-5;
-                    if !pass {
-                        failures += 1;
+            for shape in &SHAPES {
+                let layout = pack::layout(ty).expect("checked formats have a device layout");
+                let most = gemv_max_threads(shape.cols as u32 / layout.elems * layout.parts);
+                let choices: Vec<u32> = GEMV_THREAD_CHOICES.into_iter().filter(|t| *t <= most).collect();
+                let size = format!("{} x {}", shape.rows, shape.cols);
+                let (mut product, mut row, mut error) = (0f64, 0f64, None);
+                for threads in &choices {
+                    match check_format(&dev, ty, shape, *threads, &mut rng) {
+                        Ok((p, r)) => {
+                            product = if p.is_finite() { product.max(p) } else { f64::INFINITY };
+                            row = if r.is_finite() { row.max(r) } else { f64::INFINITY };
+                        }
+                        Err(e) => {
+                            error = Some(format!("{threads} threads: {e}"));
+                            break;
+                        }
                     }
-                    println!("  {:<6} {:>16.1e} {:>16.1e}  {}", ty.name(), product, row, if pass { "ok" } else { "FAILED" });
                 }
-                Err(e) => {
-                    failures += 1;
-                    println!("  {:<6} could not run: {e}", ty.name());
+                let span = format!("1-{}", choices.last().copied().unwrap_or(1));
+                match error {
+                    None => {
+                        let pass = product <= 1e-5 && row <= 1e-5;
+                        if !pass {
+                            failures += 1;
+                        }
+                        println!(
+                            "  {:<6} {:<12} {:>13} {:>9} {:>15.1e} {:>12.1e}  {}",
+                            ty.name(),
+                            shape.what,
+                            size,
+                            span,
+                            product,
+                            row,
+                            if pass { "ok" } else { "FAILED" }
+                        );
+                    }
+                    Some(e) => {
+                        failures += 1;
+                        println!("  {:<6} {:<12} {:>13} could not run: {e}", ty.name(), shape.what, size);
+                    }
                 }
             }
         }

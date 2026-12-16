@@ -27,6 +27,8 @@ pub struct RunOptions {
     /// Target size of one weights segment in megabytes; None for the default. A testing knob:
     /// a small value spreads even a small model over many segments.
     pub segment_mb: Option<usize>,
+    /// Measure and print where the GPU's time per token goes.
+    pub profile: bool,
     /// Print this many most likely tokens with their probabilities at every step (0 = off).
     pub top: usize,
 }
@@ -168,7 +170,31 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         let info = devices.get(index).ok_or_else(|| format!("there is no device {index}"))?;
         eprintln!("device: [{index}] {} ({})", info.name, info.vendor());
         let segment = opts.segment_mb.map_or(crate::engine::SEGMENT_BYTES, |mb| (mb as u64) << 20);
-        Some(crate::engine::GpuEngine::new(gpu, info, &gguf, &cfg, n_ctx, segment)?)
+        let load_started = Instant::now();
+        let mut engine = crate::engine::GpuEngine::new(gpu, info, &gguf, &cfg, n_ctx, segment)?;
+        eprintln!("weights on the device in {:.1} s", load_started.elapsed().as_secs_f64());
+        let tune_started = Instant::now();
+        let tuned = engine.tune_gemv()?;
+        eprintln!(
+            "matrix kernel tuned for this card in {:.2} s ({} matrix shapes)",
+            tune_started.elapsed().as_secs_f64(),
+            tuned.len()
+        );
+        if opts.profile {
+            for t in &tuned {
+                eprintln!(
+                    "  {:<5} {:>7} x {:<6} {:>2} threads per row  {:>8.4} ms   (first guess {:>2}: {:>8.4} ms)",
+                    t.format.name(),
+                    t.rows,
+                    t.cols,
+                    t.threads,
+                    t.ms,
+                    t.guess,
+                    t.guess_ms
+                );
+            }
+        }
+        Some(engine)
     };
     if opts.cpu {
         eprintln!("device: processor (reference implementation)");
@@ -247,6 +273,22 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         generation_time.as_secs_f64(),
         produced.len() as f64 / generation_time.as_secs_f64().max(1e-9),
     );
+    if opts.profile {
+        if let Some(engine) = gpu_engine.as_mut() {
+            let report = engine.profile(25)?;
+            let sum: f64 = report.stages.iter().map(|(_, ms)| ms).sum();
+            eprintln!(
+                "time of one token at position {}, each stage measured alone (median of 25; \
+                 {:.0} microseconds of submission cost removed):",
+                report.position, report.empty_us
+            );
+            for (label, ms) in &report.stages {
+                eprintln!("  {:<42} {:>8.3} ms {:>5.1}%", label, ms, ms / sum.max(1e-12) * 100.0);
+            }
+            eprintln!("  {:<42} {:>8.3} ms", "sum of the stages", sum);
+            eprintln!("  {:<42} {:>8.3} ms", "whole token in one submission", report.token_ms);
+        }
+    }
     if opts.verify && !opts.cpu {
         eprintln!(
             "verify: largest score difference GPU vs processor {worst_gap:.4}; steps where they picked different tokens: {disagreements}"

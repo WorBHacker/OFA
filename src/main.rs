@@ -42,6 +42,7 @@ options:
   --verify             run the processor reference alongside the GPU and compare every step (run)
   --ids                print token ids (run)
   --top <n>            print the n most likely tokens with probabilities at every step (run)
+  --profile            print where the GPU's time per token goes (run)
   --segment-mb <n>     target size of one weights buffer, default 1024; small values are for testing (run)
 ";
 
@@ -53,7 +54,7 @@ struct Args {
 
 fn parse(args: Vec<String>) -> Result<Args, String> {
     const WITH_VALUE: [&str; 6] = ["--device", "--prompt", "--max-tokens", "--ctx", "--top", "--segment-mb"];
-    const SWITCHES: [&str; 5] = ["--validate", "--raw", "--cpu", "--verify", "--ids"];
+    const SWITCHES: [&str; 6] = ["--validate", "--raw", "--cpu", "--verify", "--ids", "--profile"];
     let mut parsed = Args { positional: Vec::new(), flags: Vec::new(), values: Vec::new() };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -119,6 +120,7 @@ fn dispatch(args: &Args) -> Result<(), String> {
             validate: args.flag("--validate"),
             top: args.number("--top")?.unwrap_or(0),
             segment_mb: args.number("--segment-mb")?,
+            profile: args.flag("--profile"),
         }),
         Some(other) => Err(format!("unknown command {other}\n\n{USAGE}")),
         None => {

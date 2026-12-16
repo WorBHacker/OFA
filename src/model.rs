@@ -1,12 +1,12 @@
-//! A model as OFA sees it: its shape (Config) and its weights unpacked to 32-bit floats.
+//! A model as OFA sees it: its shape (Config) and the processor reference's copy of its weights.
 //!
 //! Supported so far: the qwen2 architecture (a standard pre-norm decoder: RMSNorm, grouped
-//! attention with rotary positions, SwiGLU feed-forward). The weights here are the reference
-//! copy on the processor; the GPU engine builds its own buffers from them.
+//! attention with rotary positions, SwiGLU feed-forward). The GPU engine reads the weights
+//! from the file itself; the copy here is only for the processor reference.
 
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorType};
 use crate::gpu::Res;
-use crate::quant::dequantize;
+use crate::quant::{dequantize, dequantize_into};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -31,11 +31,47 @@ impl Config {
     }
 }
 
-/// Row-major matrix: `rows` outputs, `cols` inputs.
+/// Row-major matrix: `rows` outputs, `cols` inputs, kept in the model file's format and
+/// unpacked one row at a time when it is used. A model with 7 billion weights takes about 5 GB
+/// of memory this way instead of 30 GB as 32-bit floats.
 pub struct Mat {
     pub rows: usize,
     pub cols: usize,
-    pub data: Vec<f32>,
+    ty: TensorType,
+    raw: Vec<u8>,
+    row_bytes: usize,
+}
+
+impl Mat {
+    pub fn new(rows: usize, cols: usize, ty: TensorType, raw: Vec<u8>) -> Res<Self> {
+        let (per_block, block_bytes) = ty.block().ok_or_else(|| format!("type {} is not supported yet", ty.name()))?;
+        if cols % per_block as usize != 0 {
+            return Err(format!("rows of {cols} values do not split into {} blocks", ty.name()));
+        }
+        let row_bytes = cols / per_block as usize * block_bytes as usize;
+        if raw.len() != rows * row_bytes {
+            return Err(format!("{} matrix data has the wrong size for {rows} x {cols}", ty.name()));
+        }
+        let mat = Self { rows, cols, ty, raw, row_bytes };
+        if rows > 0 {
+            // unpack one row now, so a format the reference cannot read is refused here, not mid-run
+            let mut scratch = vec![0f32; cols];
+            dequantize_into(ty, &mat.raw[..row_bytes], &mut scratch)?;
+        }
+        Ok(mat)
+    }
+
+    /// A matrix of 32-bit floats, for tests.
+    #[cfg(test)]
+    pub fn from_f32(rows: usize, cols: usize, data: &[f32]) -> Self {
+        Self::new(rows, cols, TensorType::F32, data.iter().flat_map(|v| v.to_le_bytes()).collect()).unwrap()
+    }
+
+    /// Unpacks row `r` into `out`, which holds `cols` values.
+    pub fn row(&self, r: usize, out: &mut [f32]) {
+        let bytes = &self.raw[r * self.row_bytes..(r + 1) * self.row_bytes];
+        dequantize_into(self.ty, bytes, out).expect("format and sizes were checked when the matrix was made");
+    }
 }
 
 pub struct Layer {
@@ -88,7 +124,7 @@ fn matrix(gguf: &Gguf, name: &str, rows: usize, cols: usize) -> Res<Mat> {
     if info.dims != [cols as u64, rows as u64] {
         return Err(format!("tensor {name} has shape {:?}, expected [{cols}, {rows}]", info.dims));
     }
-    Ok(Mat { rows, cols, data: dequantize(info.ty, &gguf.read(info)?, rows * cols)? })
+    Mat::new(rows, cols, info.ty, gguf.read(info)?)
 }
 
 pub fn config(gguf: &Gguf) -> Res<Config> {

@@ -17,7 +17,7 @@
 
 use crate::cpu::rope_sin_cos;
 use crate::gguf::{Gguf, TensorType};
-use crate::gpu::{Buffer, Device, DeviceInfo, Gpu, Pipeline, Recorder, Res};
+use crate::gpu::{Buffer, Device, DeviceInfo, Gpu, Pipeline, Res};
 use crate::model::Config;
 use crate::pack;
 use crate::quant::dequantize;
@@ -66,6 +66,32 @@ const RESERVE_BYTES: u64 = 256 << 20;
 /// Weights are spread over segments of about this size: a shader can address only a few
 /// gigabytes in one buffer, and a large model has more than that.
 pub const SEGMENT_BYTES: u64 = 1 << 30;
+/// Workgroups one dimension of a dispatch is guaranteed to take (Vulkan's minimum limit).
+pub const MAX_GROUPS_X: u32 = 65535;
+
+/// The numbers of invocations that may share one row in gemv.comp: powers of two up to the
+/// workgroup size.
+pub const GEMV_THREAD_CHOICES: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
+
+/// A first guess at how many invocations should share one row of a matrix-times-vector
+/// product: about eight parts each. The engine replaces it with a measured choice per matrix
+/// shape (`GpuEngine::tune_gemv`), because the best value depends on the shape and the card.
+pub fn gemv_threads(parts_per_row: u32) -> u32 {
+    parts_per_row.div_ceil(8).next_power_of_two().clamp(1, 64)
+}
+
+/// The most invocations worth trying for a row of `parts_per_row` parts: more would sit idle.
+pub fn gemv_max_threads(parts_per_row: u32) -> u32 {
+    parts_per_row.next_power_of_two().clamp(1, 64)
+}
+
+/// The workgroups of a matrix-times-vector product: one per 64 / threads rows, in two dimensions
+/// when there are more than `max_x` of them.
+pub fn gemv_groups(rows: u32, threads: u32, max_x: u32) -> (u32, u32, u32) {
+    let total = rows.div_ceil(64 / threads).max(1);
+    let x = total.min(max_x.max(1));
+    (x, total.div_ceil(x), 1)
+}
 
 /// A matrix on the device.
 #[derive(Clone, Copy)]
@@ -77,7 +103,32 @@ struct MatRef {
     /// Blocks per row.
     blocks: u32,
     block_words: u32,
+    /// Parts per row (blocks times the format's parts per block), see shaders/formats.glsl.
+    parts: u32,
+    /// Values per row.
+    cols: u32,
+    /// Invocations that share one row in gemv.comp.
+    threads: u32,
     ty: TensorType,
+}
+
+impl MatRef {
+    fn same_shape(&self, other: &MatRef) -> bool {
+        (self.ty, self.rows, self.blocks) == (other.ty, other.rows, other.blocks)
+    }
+}
+
+/// One matrix shape of the model and the thread count measured to be fastest for it.
+pub struct TunedShape {
+    pub format: TensorType,
+    pub rows: u32,
+    pub cols: u32,
+    pub threads: u32,
+    /// Milliseconds per product with the chosen thread count.
+    pub ms: f64,
+    /// The first guess (`gemv_threads`) and its milliseconds per product.
+    pub guess: u32,
+    pub guess_ms: f64,
 }
 
 struct LayerRefs {
@@ -107,6 +158,82 @@ struct StateMap {
     scores: u32,
     logits: u32,
     len: u32,
+}
+
+/// What a group of dispatches does, for the time breakdown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Embed,
+    Norm,
+    AttnProject,
+    Rope,
+    Scores,
+    Mix,
+    AttnOut,
+    FfnIn,
+    Activation,
+    FfnOut,
+    Output,
+    Readback,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 12] = [
+        Stage::Embed,
+        Stage::Norm,
+        Stage::AttnProject,
+        Stage::Rope,
+        Stage::Scores,
+        Stage::Mix,
+        Stage::AttnOut,
+        Stage::FfnIn,
+        Stage::Activation,
+        Stage::FfnOut,
+        Stage::Output,
+        Stage::Readback,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Stage::Embed => "embedding lookup",
+            Stage::Norm => "normalisation",
+            Stage::AttnProject => "attention: query/key/value matrices",
+            Stage::Rope => "attention: rotary positions",
+            Stage::Scores => "attention: scores",
+            Stage::Mix => "attention: softmax and mix",
+            Stage::AttnOut => "attention: output matrix",
+            Stage::FfnIn => "feed-forward: gate and up matrices",
+            Stage::Activation => "feed-forward: activation",
+            Stage::FfnOut => "feed-forward: down matrix",
+            Stage::Output => "output matrix (scores of every token)",
+            Stage::Readback => "copy of the scores to the processor",
+        }
+    }
+}
+
+struct Op {
+    pipeline: usize,
+    set: usize,
+    push: Vec<u8>,
+    groups: (u32, u32, u32),
+}
+
+/// Dispatches that do not depend on each other. A barrier follows every group.
+struct Group {
+    stage: Stage,
+    ops: Vec<Op>,
+}
+
+/// Where the time of one token goes, measured by `GpuEngine::profile`.
+pub struct ProfileReport {
+    /// The position the token was measured at (attention cost grows with it).
+    pub position: usize,
+    /// Median time of an empty submission, microseconds; already subtracted below.
+    pub empty_us: f64,
+    /// Median time of a whole token, milliseconds.
+    pub token_ms: f64,
+    /// Median time of each stage alone (all its layers in one submission), milliseconds.
+    pub stages: Vec<(&'static str, f64)>,
 }
 
 struct Planned {
@@ -161,6 +288,9 @@ impl WeightPlan<'_> {
             rows: rows as u32,
             blocks: blocks as u32,
             block_words: layout.words,
+            parts: blocks as u32 * layout.parts,
+            cols: cols as u32,
+            threads: gemv_threads(blocks as u32 * layout.parts),
             ty: info.ty,
         })
     }
@@ -239,6 +369,8 @@ impl GpuEngine {
             }
             let offset = params.len() as u32;
             params.extend(dequantize(tensor.ty, &gguf.read(tensor)?, len)?);
+            // every vector starts at a multiple of 4, so shaders can read four values at a time
+            params.resize(params.len().div_ceil(4) * 4, 0.0);
             Ok(offset)
         };
         let mut optional = |name: &str, len: usize| -> Res<Option<u32>> {
@@ -378,7 +510,7 @@ impl GpuEngine {
             let buffer = engine.dev.card_buffer(bytes)?;
             engine.buffers.push(buffer);
         }
-        let readback = engine.dev.host_buffer(cfg.n_vocab as u64 * 4)?;
+        let readback = engine.dev.readback_buffer(cfg.n_vocab as u64 * 4)?;
         engine.readback = engine.dev.map(&readback)? as *const u8;
         engine.buffers.push(readback);
 
@@ -406,7 +538,7 @@ impl GpuEngine {
         engine.p_silu = engine.add_pipeline(shader!("silu_mul"), 3)?;
         for ty in formats {
             let spirv = gemv_shader(ty).ok_or_else(|| format!("no shader for the weight format {}", ty.name()))?;
-            let index = engine.add_pipeline(spirv, 7)?;
+            let index = engine.add_pipeline(spirv, 8)?;
             engine.p_gemv.push((ty, index));
         }
         Ok(engine)
@@ -424,12 +556,183 @@ impl GpuEngine {
         Ok(self.pipelines.len() - 1)
     }
 
+    /// Calls `f` on every matrix that goes through gemv.comp.
+    fn for_each_gemv(&mut self, mut f: impl FnMut(&mut MatRef)) {
+        f(&mut self.output);
+        for layer in &mut self.layers {
+            for mat in [
+                &mut layer.wq,
+                &mut layer.wk,
+                &mut layer.wv,
+                &mut layer.wo,
+                &mut layer.w_gate,
+                &mut layer.w_up,
+                &mut layer.w_down,
+            ] {
+                f(mat);
+            }
+        }
+    }
+
+    /// Measures, for every distinct matrix shape of the model, how many invocations per row make
+    /// gemv.comp fastest on this card, and uses that from now on. Runs on the real weights
+    /// before generation starts; the scratch vectors it writes are overwritten by the first
+    /// token.
+    ///
+    /// A candidate is timed by running the products of up to eight matrices of that shape (from
+    /// different layers) in one submission, so the weights come from video memory as they do in
+    /// real use; repeating one matrix would keep it in the card's cache and favour the wrong
+    /// choice. Short measurements are repeated three times and the fastest is kept; the cost of
+    /// an empty submission is taken off.
+    pub fn tune_gemv(&mut self) -> Res<Vec<TunedShape>> {
+        // every matrix, grouped by shape in order of first appearance
+        const SAMPLE: usize = 8;
+        let mut shapes: Vec<Vec<MatRef>> = Vec::new();
+        self.for_each_gemv(|mat| match shapes.iter_mut().find(|group| group[0].same_shape(mat)) {
+            Some(group) if group.len() < SAMPLE => group.push(*mat),
+            Some(_) => {}
+            None => shapes.push(vec![*mat]),
+        });
+        // scratch: the input is read from the feed-forward region, the result written over the scores
+        let (x, x_len, dst, dst_len) =
+            (self.map.gate, self.cfg.n_ff as u32, self.map.logits, self.cfg.n_vocab as u32);
+        let mut empty = Vec::with_capacity(50);
+        for _ in 0..50 {
+            empty.push(self.dev.record(|_| {})?.as_secs_f64() * 1e3);
+        }
+        empty.sort_by(|a, b| a.total_cmp(b));
+        let empty_ms = empty[25];
+
+        let mut tuned = Vec::with_capacity(shapes.len());
+        for group in shapes {
+            let shape = group[0];
+            let guess = shape.threads;
+            if shape.cols > x_len || shape.rows > dst_len {
+                // no scratch space large enough: keep the guess
+                tuned.push(TunedShape {
+                    format: shape.ty,
+                    rows: shape.rows,
+                    cols: shape.cols,
+                    threads: guess,
+                    ms: f64::NAN,
+                    guess,
+                    guess_ms: f64::NAN,
+                });
+                continue;
+            }
+            let pipeline = self.p_gemv.iter().find(|(ty, _)| *ty == shape.ty).expect("a pipeline exists for every format").1;
+            // milliseconds per product: `rounds` passes over every matrix of the shape
+            let time = |threads: u32, rounds: u32| -> Res<f64> {
+                let groups = gemv_groups(shape.rows, threads, MAX_GROUPS_X);
+                let elapsed = self.dev.record(|r| {
+                    for _ in 0..rounds {
+                        for mat in &group {
+                            let push = words(&[mat.word, x, dst, 0, mat.rows, mat.blocks, 0, threads]);
+                            r.dispatch(&self.pipelines[pipeline], mat.segment as usize, &push, groups);
+                            r.barrier();
+                        }
+                    }
+                })?;
+                let products = rounds as f64 * group.len() as f64;
+                Ok((elapsed.as_secs_f64() * 1e3 - empty_ms).max(0.0) / products)
+            };
+            let (mut best, mut best_ms, mut guess_ms) = (guess, f64::INFINITY, f64::NAN);
+            for threads in GEMV_THREAD_CHOICES.into_iter().filter(|t| *t <= gemv_max_threads(shape.parts)) {
+                let first = time(threads, 1)?; // also the warm-up for this choice
+                // enough passes for about 1.5 ms of work per submission, so timing noise stays small;
+                // a long measurement is already steady, so it is not repeated
+                let pass_ms = first * group.len() as f64;
+                let rounds = ((1.5 / pass_ms.max(1e-3)).ceil() as u32).clamp(1, 64);
+                let repeats = if pass_ms > 5.0 { 1 } else { 3 };
+                let mut ms = f64::INFINITY;
+                for _ in 0..repeats {
+                    ms = ms.min(time(threads, rounds)?);
+                }
+                if threads == guess {
+                    guess_ms = ms;
+                }
+                if ms < best_ms {
+                    (best, best_ms) = (threads, ms);
+                }
+            }
+            tuned.push(TunedShape {
+                format: shape.ty,
+                rows: shape.rows,
+                cols: shape.cols,
+                threads: best,
+                ms: best_ms,
+                guess,
+                guess_ms,
+            });
+        }
+        self.for_each_gemv(|mat| {
+            if let Some(t) = tuned.iter().find(|t| (t.format, t.rows, t.cols) == (mat.ty, mat.rows, mat.cols)) {
+                mat.threads = t.threads;
+            }
+        });
+        Ok(tuned)
+    }
+
     fn keys(&self, layer: usize) -> u32 {
         (layer * 2 * self.n_ctx * self.cfg.kv_dim()) as u32
     }
 
     fn values(&self, layer: usize) -> u32 {
         ((layer * 2 + 1) * self.n_ctx * self.cfg.kv_dim()) as u32
+    }
+
+    /// Measures where the time of one token goes, at the current position. Each measurement is
+    /// one submission timed from submit to completion, repeated `repeats` times; the median is
+    /// kept and the median cost of an empty submission is subtracted. Every stage is measured
+    /// with all of its layers in one submission, so the fixed cost of a submission is paid once.
+    ///
+    /// The working state is overwritten while measuring: call it when generation is over.
+    /// (Two other ways were tried and rejected: GPU timestamps inside the token's command buffer
+    /// put the time on the wrong stage, and one submission per stage instance mostly measured
+    /// the submissions themselves.)
+    pub fn profile(&mut self, repeats: usize) -> Res<ProfileReport> {
+        if self.pos >= self.n_ctx {
+            return Err("the context is full: no position left to measure at".into());
+        }
+        let repeats = repeats.max(3);
+        let work = self.build_token(0, true);
+        let n = self.n_segments;
+        let (logit_offset, logit_bytes) = (self.map.logits as u64 * 4, self.cfg.n_vocab as u64 * 4);
+        let run_groups = |only: Option<Stage>| -> Res<f64> {
+            let mut times = Vec::with_capacity(repeats);
+            for _ in 0..repeats {
+                let time = self.dev.record(|r| {
+                    for group in work.iter().filter(|g| only.is_none_or(|stage| g.stage == stage)) {
+                        for op in &group.ops {
+                            r.dispatch(&self.pipelines[op.pipeline], op.set, &op.push, op.groups);
+                        }
+                        r.barrier();
+                    }
+                    if only.is_none() || only == Some(Stage::Readback) {
+                        r.copy(&self.buffers[n + 1], logit_offset, &self.buffers[n + 3], 0, logit_bytes);
+                    }
+                })?;
+                times.push(time.as_secs_f64() * 1e3);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            Ok(times[times.len() / 2])
+        };
+        let mut empty = Vec::with_capacity(100);
+        for _ in 0..100 {
+            empty.push(self.dev.record(|_| {})?.as_secs_f64() * 1e3);
+        }
+        empty.sort_by(|a, b| a.total_cmp(b));
+        let empty_ms = empty[50];
+        run_groups(None)?; // warm-up: the card raises its clocks
+        let token_ms = (run_groups(None)? - empty_ms).max(0.0);
+        let mut stages = Vec::new();
+        for stage in Stage::ALL {
+            if stage != Stage::Readback && !work.iter().any(|g| g.stage == stage) {
+                continue;
+            }
+            stages.push((stage.label(), (run_groups(Some(stage))? - empty_ms).max(0.0)));
+        }
+        Ok(ProfileReport { position: self.pos, empty_us: empty_ms * 1e3, token_ms, stages })
     }
 
     /// Feeds one token at the next position. Returns the scores for the following token when asked.
@@ -440,7 +743,20 @@ impl GpuEngine {
         if token as usize >= self.cfg.n_vocab {
             return Err(format!("token {token} is outside the vocabulary"));
         }
-        self.dev.record(|r| self.record_token(r, token, want_logits))?;
+        let work = self.build_token(token, want_logits);
+        let n = self.n_segments;
+        let (logit_offset, logit_bytes) = (self.map.logits as u64 * 4, self.cfg.n_vocab as u64 * 4);
+        self.dev.record(|r| {
+            for group in &work {
+                for op in &group.ops {
+                    r.dispatch(&self.pipelines[op.pipeline], op.set, &op.push, op.groups);
+                }
+                r.barrier();
+            }
+            if want_logits {
+                r.copy(&self.buffers[n + 1], logit_offset, &self.buffers[n + 3], 0, logit_bytes);
+            }
+        })?;
         self.pos += 1;
         if !want_logits {
             return Ok(None);
@@ -453,9 +769,9 @@ impl GpuEngine {
         Ok(Some(logits))
     }
 
-    fn record_token(&self, r: &Recorder, token: u32, want_logits: bool) {
+    /// Everything the card has to do for one token, as groups of independent dispatches in order.
+    fn build_token(&self, token: u32, want_logits: bool) -> Vec<Group> {
         let cfg = &self.cfg;
-        let p = |index: usize| &self.pipelines[index];
         let m = &self.map;
         let (e, ff, hd, kv) = (cfg.n_embd as u32, cfg.n_ff as u32, cfg.head_dim as u32, cfg.kv_dim() as u32);
         let (n_head, n_head_kv, n_ctx) = (cfg.n_head as u32, cfg.n_head_kv as u32, self.n_ctx as u32);
@@ -466,65 +782,67 @@ impl GpuEngine {
         let norm = |src: u32, dst: u32, weight: u32| {
             let mut push = words(&[src, dst, weight, e]);
             push.extend_from_slice(&cfg.norm_eps.to_ne_bytes());
-            r.dispatch(p(self.p_rmsnorm), 0, &push, (1, 1, 1));
+            Op { pipeline: self.p_rmsnorm, set: 0, push, groups: (1, 1, 1) }
         };
         let gemv = |mat: MatRef, x: u32, dst: u32, bias: Option<u32>, flags: u32| {
             let pipeline = self.p_gemv.iter().find(|(ty, _)| *ty == mat.ty).expect("a pipeline exists for every format").1;
             let flags = flags | if bias.is_some() { HAS_BIAS } else { 0 };
-            let push = words(&[mat.word, x, dst, bias.unwrap_or(0), mat.rows, mat.blocks, flags]);
-            r.dispatch(p(pipeline), mat.segment as usize, &push, groups(mat.rows));
+            let push = words(&[mat.word, x, dst, bias.unwrap_or(0), mat.rows, mat.blocks, flags, mat.threads]);
+            let groups = gemv_groups(mat.rows, mat.threads, MAX_GROUPS_X);
+            Op { pipeline, set: mat.segment as usize, push, groups }
         };
+        let simple = |pipeline: usize, push: Vec<u8>, groups: (u32, u32, u32)| Op { pipeline, set: 0, push, groups };
+
+        let mut work: Vec<Group> = Vec::with_capacity(3 + 10 * self.layers.len());
+        let mut add = |stage: Stage, ops: Vec<Op>| work.push(Group { stage, ops });
 
         // the token's embedding becomes the running vector x
         let row = self.embd.word + token * self.embd.blocks * self.embd.block_words;
-        r.dispatch(p(self.p_embed), self.embd.segment as usize, &words(&[row, m.x, e]), groups(e));
-        r.barrier();
+        add(
+            Stage::Embed,
+            vec![Op { pipeline: self.p_embed, set: self.embd.segment as usize, push: words(&[row, m.x, e]), groups: groups(e) }],
+        );
 
         for (il, layer) in self.layers.iter().enumerate() {
             let key_here = self.keys(il) + pos * kv;
             let value_here = self.values(il) + pos * kv;
 
             // attention: query, and this position's key and value straight into the cache
-            norm(m.x, m.h, layer.attn_norm);
-            r.barrier();
-            gemv(layer.wq, m.h, m.q, layer.bq, 0);
-            gemv(layer.wk, m.h, key_here, layer.bk, DST_IS_CACHE);
-            gemv(layer.wv, m.h, value_here, layer.bv, DST_IS_CACHE);
-            r.barrier();
-            r.dispatch(p(self.p_rope), 0, &words(&[m.q, n_head, hd, table, 0]), groups(n_head * hd / 2));
-            r.dispatch(p(self.p_rope), 0, &words(&[key_here, n_head_kv, hd, table, 1]), groups(n_head_kv * hd / 2));
-            r.barrier();
-
+            add(Stage::Norm, vec![norm(m.x, m.h, layer.attn_norm)]);
+            add(
+                Stage::AttnProject,
+                vec![
+                    gemv(layer.wq, m.h, m.q, layer.bq, 0),
+                    gemv(layer.wk, m.h, key_here, layer.bk, DST_IS_CACHE),
+                    gemv(layer.wv, m.h, value_here, layer.bv, DST_IS_CACHE),
+                ],
+            );
+            add(
+                Stage::Rope,
+                vec![
+                    simple(self.p_rope, words(&[m.q, n_head, hd, table, 0]), groups(n_head * hd / 2)),
+                    simple(self.p_rope, words(&[key_here, n_head_kv, hd, table, 1]), groups(n_head_kv * hd / 2)),
+                ],
+            );
             let mut push = words(&[m.q, self.keys(il), m.scores, pos + 1, hd, kv, group, n_ctx]);
             push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_ne_bytes());
-            r.dispatch(p(self.p_scores), 0, &push, ((pos + 1).div_ceil(64), n_head, 1));
-            r.barrier();
+            add(Stage::Scores, vec![simple(self.p_scores, push, ((pos + 1).div_ceil(64), n_head, 1))]);
             let push = words(&[m.scores, self.values(il), m.mixed, pos + 1, hd, kv, group, n_ctx]);
-            r.dispatch(p(self.p_mix), 0, &push, (hd.div_ceil(64), n_head, 1));
-            r.barrier();
-            gemv(layer.wo, m.mixed, m.x, layer.bo, ADD_TO_DST);
-            r.barrier();
+            add(Stage::Mix, vec![simple(self.p_mix, push, (hd.div_ceil(64), n_head, 1))]);
+            add(Stage::AttnOut, vec![gemv(layer.wo, m.mixed, m.x, layer.bo, ADD_TO_DST)]);
 
             // feed-forward
-            norm(m.x, m.h, layer.ffn_norm);
-            r.barrier();
-            gemv(layer.w_gate, m.h, m.gate, None, 0);
-            gemv(layer.w_up, m.h, m.up, None, 0);
-            r.barrier();
-            r.dispatch(p(self.p_silu), 0, &words(&[m.gate, m.up, ff]), groups(ff));
-            r.barrier();
-            gemv(layer.w_down, m.gate, m.x, None, ADD_TO_DST);
-            r.barrier();
+            add(Stage::Norm, vec![norm(m.x, m.h, layer.ffn_norm)]);
+            add(Stage::FfnIn, vec![gemv(layer.w_gate, m.h, m.gate, None, 0), gemv(layer.w_up, m.h, m.up, None, 0)]);
+            add(Stage::Activation, vec![simple(self.p_silu, words(&[m.gate, m.up, ff]), groups(ff))]);
+            add(Stage::FfnOut, vec![gemv(layer.w_down, m.gate, m.x, None, ADD_TO_DST)]);
         }
 
         if want_logits {
-            norm(m.x, m.h, self.out_norm);
-            r.barrier();
-            gemv(self.output, m.h, m.logits, None, 0);
-            r.barrier();
-            let n = self.n_segments;
-            r.copy(&self.buffers[n + 1], m.logits as u64 * 4, &self.buffers[n + 3], 0, cfg.n_vocab as u64 * 4);
+            add(Stage::Norm, vec![norm(m.x, m.h, self.out_norm)]);
+            add(Stage::Output, vec![gemv(self.output, m.h, m.logits, None, 0)]);
         }
+        work
     }
 }
 
