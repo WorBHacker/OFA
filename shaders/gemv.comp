@@ -1,34 +1,30 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 // One linear layer for one token: y = W * x (+ bias), one output row per invocation.
-// W is stored row by row in groups of four values; x is a vector in the state.
-// The result is stored in the state, added to the state (a residual connection) or stored
-// in the key/value cache.
-
-#ifdef STORE_F16
-#extension GL_EXT_shader_16bit_storage : require
-#define STORE_VEC4 f16vec4
-#else
-#define STORE_VEC4 vec4
-#endif
+// W stays in the model file's compressed format and is unpacked block by block while it is
+// multiplied (formats.glsl). The result is stored in the state, added to the state (a residual
+// connection) or stored in the key/value cache.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer Weights { STORE_VEC4 w[]; };
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
 layout(set = 0, binding = 2, std430) buffer State { float s[]; };
 layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
+
+#include "formats.glsl"
 
 const uint HAS_BIAS = 1u;
 const uint ADD_TO_DST = 2u;
 const uint DST_IS_CACHE = 4u;
 
 layout(push_constant) uniform Push {
-    uint w4;      // first group of the matrix, in fours
+    uint mat;     // first word of the matrix
     uint x;       // input vector in the state
     uint dst;
     uint bias;    // offset in the parameter buffer
     uint rows;
-    uint cols4;   // row length in fours
+    uint blocks;  // blocks per row
     uint flags;
 } pc;
 
@@ -37,13 +33,11 @@ void main() {
     if (r >= pc.rows) {
         return;
     }
-    uint row = pc.w4 + r * pc.cols4;
-    vec4 acc = vec4(0.0);  // four partial sums
-    for (uint c = 0u; c < pc.cols4; ++c) {
-        uint xo = pc.x + c * 4u;
-        acc += vec4(w[row + c]) * vec4(s[xo], s[xo + 1u], s[xo + 2u], s[xo + 3u]);
+    uint row = pc.mat + r * pc.blocks * BLOCK_WORDS;
+    float y = 0.0;
+    for (uint b = 0u; b < pc.blocks; ++b) {
+        y += block_dot(row + b * BLOCK_WORDS, pc.x + b * BLOCK_ELEMS);
     }
-    float y = acc.x + acc.y + acc.z + acc.w;
     if ((pc.flags & HAS_BIAS) != 0u) {
         y += params[pc.bias + r];
     }

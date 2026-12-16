@@ -1,34 +1,24 @@
 #version 460
-// Copies one row of a weight matrix into the state: the embedding of a token.
-// Weights are addressed in groups of four values, so offsets and lengths are in fours.
-
-#ifdef STORE_F16
-#extension GL_EXT_shader_16bit_storage : require
-#define STORE_VEC4 f16vec4
-#else
-#define STORE_VEC4 vec4
-#endif
+#extension GL_GOOGLE_include_directive : require
+// Unpacks one row of a weight matrix into the state: the embedding of a token.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer Weights { STORE_VEC4 w[]; };
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
 layout(set = 0, binding = 2, std430) buffer State { float s[]; };
 
+#include "formats.glsl"
+
 layout(push_constant) uniform Push {
-    uint row4;   // first group of the row, in fours
-    uint dst;    // where in the state the row goes
-    uint n4;     // row length in fours
+    uint row;   // first word of the row
+    uint dst;   // where in the state the row goes
+    uint n;     // row length in values
 } pc;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.n4) {
+    if (i >= pc.n) {
         return;
     }
-    vec4 v = vec4(w[pc.row4 + i]);
-    uint d = pc.dst + i * 4u;
-    s[d] = v.x;
-    s[d + 1u] = v.y;
-    s[d + 2u] = v.z;
-    s[d + 3u] = v.w;
+    s[pc.dst + i] = block_elem(pc.row + (i / BLOCK_ELEMS) * BLOCK_WORDS, i % BLOCK_ELEMS);
 }

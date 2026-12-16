@@ -156,8 +156,8 @@ fn run_gemm(
         dev.upload(&buf_a, a)?;
         dev.upload(&buf_b, b)?;
         dev.upload(&buf_c, &vec![0xFFu8; c_bytes])?;
-        let pipeline = dev.pipeline(spirv, spec, 3, one_subgroup, 0)?;
-        dev.bind(&pipeline, &[&buf_a, &buf_b, &buf_c]);
+        let pipeline = dev.pipeline(spirv, spec, 3, one_subgroup, 0, 1)?;
+        dev.bind(&pipeline, 0, &[&buf_a, &buf_b, &buf_c]);
         let timed = time_runs(dev, &pipeline, groups);
         dev.destroy(pipeline);
         let timing = timed?;

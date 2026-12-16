@@ -449,7 +449,9 @@ pub struct Pipeline {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     desc_pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    /// One or more descriptor sets with the same layout, so one pipeline can be pointed at
+    /// different buffers from dispatch to dispatch.
+    sets: Vec<vk::DescriptorSet>,
 }
 
 pub struct Device {
@@ -590,6 +592,17 @@ impl Device {
         result
     }
 
+    /// Copies 32-bit words into the buffer starting at word `first`, in pieces, so that a large
+    /// tensor never needs a staging buffer of its full size.
+    pub fn upload_words(&self, target: &Buffer, first: u64, words: &[u32]) -> Res<()> {
+        const PIECE: usize = 16 << 20; // 64 MB of words
+        for (i, piece) in words.chunks(PIECE).enumerate() {
+            let bytes = unsafe { std::slice::from_raw_parts(piece.as_ptr() as *const u8, piece.len() * 4) };
+            self.upload_at(target, (first + (i * PIECE) as u64) * 4, bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn download(&self, source: &Buffer) -> Res<Vec<u8>> {
         let size = source.size;
         let stage = self.staging(size)?;
@@ -611,7 +624,7 @@ impl Device {
     /// A compute pipeline over `buffers` storage buffers (bindings 0..n of set 0).
     /// `spec` are the specialization constants with ids 0..n. With `one_subgroup` the stage is
     /// required to run full subgroups of exactly that size. `push_bytes` is the size of the
-    /// shader's push constant block (0 for none).
+    /// shader's push constant block (0 for none). `sets` is how many descriptor sets to make.
     pub fn pipeline(
         &self,
         spirv: &[u8],
@@ -619,6 +632,7 @@ impl Device {
         buffers: u32,
         one_subgroup: Option<u32>,
         push_bytes: u32,
+        sets: u32,
     ) -> Res<Pipeline> {
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).map_err(|e| format!("bad SPIR-V: {e}"))?;
         unsafe {
@@ -680,25 +694,30 @@ impl Device {
                 }
             };
 
-            let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(buffers)];
+            let sets = sets.max(1);
+            let sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(buffers * sets)];
             let desc_pool = vkerr(
                 self.dev.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),
+                    &vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&sizes),
                     None,
                 ),
                 "create descriptor pool",
             )?;
-            let set = vkerr(
+            let layouts = vec![set_layout; sets as usize];
+            let sets = vkerr(
                 self.dev.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&set_layouts),
+                    &vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&layouts),
                 ),
-                "allocate descriptor set",
-            )?[0];
-            Ok(Pipeline { module, set_layout, layout, pipeline, desc_pool, set })
+                "allocate descriptor sets",
+            )?;
+            Ok(Pipeline { module, set_layout, layout, pipeline, desc_pool, sets })
         }
     }
 
-    pub fn bind(&self, pipeline: &Pipeline, buffers: &[&Buffer]) {
+    /// Points descriptor set `set` of the pipeline at these buffers (bindings 0..n).
+    pub fn bind(&self, pipeline: &Pipeline, set: usize, buffers: &[&Buffer]) {
         let infos: Vec<_> = buffers
             .iter()
             .map(|b| [vk::DescriptorBufferInfo::default().buffer(b.buf).offset(0).range(vk::WHOLE_SIZE)])
@@ -708,7 +727,7 @@ impl Device {
             .enumerate()
             .map(|(i, info)| {
                 vk::WriteDescriptorSet::default()
-                    .dst_set(pipeline.set)
+                    .dst_set(pipeline.sets[set])
                     .dst_binding(i as u32)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(info)
@@ -731,7 +750,7 @@ impl Device {
                 vk::PipelineBindPoint::COMPUTE,
                 pipeline.layout,
                 0,
-                &[pipeline.set],
+                &[pipeline.sets[0]],
                 &[],
             );
             self.dev.cmd_dispatch(cb, groups.0, groups.1, groups.2);
@@ -756,7 +775,8 @@ pub struct Recorder<'a> {
 }
 
 impl Recorder<'_> {
-    pub fn dispatch(&self, pipeline: &Pipeline, push: &[u8], groups: (u32, u32, u32)) {
+    /// Runs the pipeline with its descriptor set number `set`.
+    pub fn dispatch(&self, pipeline: &Pipeline, set: usize, push: &[u8], groups: (u32, u32, u32)) {
         let dev = &self.dev.dev;
         unsafe {
             dev.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline);
@@ -765,7 +785,7 @@ impl Recorder<'_> {
                 vk::PipelineBindPoint::COMPUTE,
                 pipeline.layout,
                 0,
-                &[pipeline.set],
+                &[pipeline.sets[set]],
                 &[],
             );
             if !push.is_empty() {

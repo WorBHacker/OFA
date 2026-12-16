@@ -4,12 +4,14 @@
 //! not by its name.
 
 mod bench;
+mod check;
 mod cpu;
 mod engine;
 mod gguf;
 mod gpu;
 mod half;
 mod model;
+mod pack;
 mod probe;
 mod quant;
 mod run;
@@ -24,6 +26,7 @@ usage: ofa <command> [arguments] [options]
 commands:
   probe                      list the Vulkan devices, their kernel tier and memory budget
   bench                      run and verify the matrix multiply kernels on every device
+  check                      verify the unpacking of every weight format on every device
   inspect <model.gguf>       show what is inside a model file
   tokenize <model.gguf> <text>   print the token ids of a text
   run <model.gguf> --prompt <text>   generate text
@@ -37,9 +40,9 @@ options:
   --ctx <n>            context size in tokens, default 2048 (run)
   --cpu                run on the processor reference instead of a GPU (run)
   --verify             run the processor reference alongside the GPU and compare every step (run)
-  --wide               keep 32-bit weights on the GPU instead of 16-bit (run)
   --ids                print token ids (run)
   --top <n>            print the n most likely tokens with probabilities at every step (run)
+  --segment-mb <n>     target size of one weights buffer, default 1024; small values are for testing (run)
 ";
 
 struct Args {
@@ -49,8 +52,8 @@ struct Args {
 }
 
 fn parse(args: Vec<String>) -> Result<Args, String> {
-    const WITH_VALUE: [&str; 5] = ["--device", "--prompt", "--max-tokens", "--ctx", "--top"];
-    const SWITCHES: [&str; 6] = ["--validate", "--raw", "--cpu", "--verify", "--ids", "--wide"];
+    const WITH_VALUE: [&str; 6] = ["--device", "--prompt", "--max-tokens", "--ctx", "--top", "--segment-mb"];
+    const SWITCHES: [&str; 5] = ["--validate", "--raw", "--cpu", "--verify", "--ids"];
     let mut parsed = Args { positional: Vec::new(), flags: Vec::new(), values: Vec::new() };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -97,6 +100,7 @@ fn dispatch(args: &Args) -> Result<(), String> {
     match command {
         Some("probe") => probe::run(&gpu::Gpu::new(args.flag("--validate"))?),
         Some("bench") => bench::run(&gpu::Gpu::new(args.flag("--validate"))?, args.number("--device")?),
+        Some("check") => check::run(&gpu::Gpu::new(args.flag("--validate"))?, args.number("--device")?),
         Some("inspect") => run::inspect(&model()?),
         Some("tokenize") => {
             let text = text_argument(args.positional.get(2).ok_or("a text is needed")?)?;
@@ -113,8 +117,8 @@ fn dispatch(args: &Args) -> Result<(), String> {
             show_ids: args.flag("--ids"),
             verify: args.flag("--verify"),
             validate: args.flag("--validate"),
-            wide: args.flag("--wide"),
             top: args.number("--top")?.unwrap_or(0),
+            segment_mb: args.number("--segment-mb")?,
         }),
         Some(other) => Err(format!("unknown command {other}\n\n{USAGE}")),
         None => {

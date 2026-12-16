@@ -24,8 +24,9 @@ pub struct RunOptions {
     /// Run the processor reference alongside the GPU and compare every step.
     pub verify: bool,
     pub validate: bool,
-    /// Keep the weights as 32-bit floats on the GPU instead of 16-bit.
-    pub wide: bool,
+    /// Target size of one weights segment in megabytes; None for the default. A testing knob:
+    /// a small value spreads even a small model over many segments.
+    pub segment_mb: Option<usize>,
     /// Print this many most likely tokens with their probabilities at every step (0 = off).
     pub top: usize,
 }
@@ -137,11 +138,8 @@ pub fn run(opts: &RunOptions) -> Res<()> {
     let gguf = Gguf::open(&opts.model)?;
     let cfg = model::config(&gguf)?;
     let tokenizer = Tokenizer::load(&gguf)?;
-    let mut weights = model::load(&gguf, &cfg)?;
-    if !opts.cpu && !opts.wide {
-        // the GPU holds 16-bit weights: give the reference the very same numbers
-        model::round_to_half(&mut weights);
-    }
+    // the unpacked copy of the weights is only for the processor reference
+    let weights = if opts.cpu || opts.verify { Some(model::load(&gguf, &cfg)?) } else { None };
     eprintln!("model : {}", describe(&cfg));
     eprintln!("loaded in {:.1} s", started.elapsed().as_secs_f64());
 
@@ -157,7 +155,7 @@ pub fn run(opts: &RunOptions) -> Res<()> {
     let mut stop: Vec<u32> = tokenizer.eos.into_iter().collect();
     stop.extend(["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tokenizer.id_of(t)));
 
-    let mut reference = (opts.cpu || opts.verify).then(|| CpuEngine::new(&cfg, &weights, n_ctx));
+    let mut reference = weights.as_ref().map(|w| CpuEngine::new(&cfg, w, n_ctx));
     let mut gpu_engine = if opts.cpu {
         None
     } else {
@@ -169,7 +167,8 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         };
         let info = devices.get(index).ok_or_else(|| format!("there is no device {index}"))?;
         eprintln!("device: [{index}] {} ({})", info.name, info.vendor());
-        Some(crate::engine::GpuEngine::new(gpu, info, &cfg, &weights, n_ctx, opts.wide)?)
+        let segment = opts.segment_mb.map_or(crate::engine::SEGMENT_BYTES, |mb| (mb as u64) << 20);
+        Some(crate::engine::GpuEngine::new(gpu, info, &gguf, &cfg, n_ctx, segment)?)
     };
     if opts.cpu {
         eprintln!("device: processor (reference implementation)");

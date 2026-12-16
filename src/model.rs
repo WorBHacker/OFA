@@ -165,31 +165,3 @@ pub fn load(gguf: &Gguf, cfg: &Config) -> Res<Weights> {
     }
     Ok(Weights { tok_embd, layers, out_norm: vector(gguf, "output_norm.weight", e)?, output })
 }
-
-/// Rounds every matrix to the nearest 16-bit float value, in place. After this the processor
-/// reference computes with exactly the numbers the GPU holds in its 16-bit weights buffer.
-pub fn round_to_half(w: &mut Weights) {
-    use crate::half::{f16_to_f32, f32_to_f16};
-    let round = |mat: &mut Mat| {
-        for value in mat.data.iter_mut() {
-            *value = f16_to_f32(f32_to_f16(*value));
-        }
-    };
-    round(&mut w.tok_embd);
-    if let Some(output) = w.output.as_mut() {
-        round(output);
-    }
-    for layer in w.layers.iter_mut() {
-        for mat in [
-            &mut layer.wq,
-            &mut layer.wk,
-            &mut layer.wv,
-            &mut layer.wo,
-            &mut layer.w_gate,
-            &mut layer.w_up,
-            &mut layer.w_down,
-        ] {
-            round(mat);
-        }
-    }
-}
