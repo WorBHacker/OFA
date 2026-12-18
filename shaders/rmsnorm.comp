@@ -1,9 +1,10 @@
 #version 460
-// RMS normalisation of one vector: dst = src / sqrt(mean(src^2) + eps) * weight.
-// One workgroup of 128 invocations (the most every Vulkan device is guaranteed to run): each sums
-// the squares of its share, four values per read; the shares are added up in shared memory by
-// halving; then every invocation writes its share of the result.
-// n, src, dst and weight must be multiples of 4, and dst must not overlap src.
+// RMS normalisation of a vector: dst = src / sqrt(mean(src^2) + eps) * weight.
+// One workgroup of 128 invocations (the most every Vulkan device is guaranteed to run) per
+// vector: each invocation sums the squares of its share, four values per read; the shares are
+// added up in shared memory by halving; then every invocation writes its share of the result.
+// A batch is one workgroup per token: token t's vectors start t * stride after the first's.
+// n, src, dst, weight and stride must be multiples of 4, and dst must not overlap src.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -16,6 +17,7 @@ layout(push_constant) uniform Push {
     uint weight;  // offset in the parameter buffer
     uint n;
     float eps;
+    uint stride;
 } pc;
 
 shared float partial[128];
@@ -23,7 +25,8 @@ shared float partial[128];
 void main() {
     uint id = gl_LocalInvocationIndex;
     uint n4 = pc.n >> 2;
-    uint src4 = pc.src >> 2;
+    uint token = gl_WorkGroupID.x * pc.stride;
+    uint src4 = (pc.src + token) >> 2;
     float sum = 0.0;
     for (uint i = id; i < n4; i += 128u) {
         vec4 v = s4[src4 + i];
@@ -38,7 +41,7 @@ void main() {
         barrier();
     }
     float scale = inversesqrt(partial[0] / float(pc.n) + pc.eps);
-    uint dst4 = pc.dst >> 2;
+    uint dst4 = (pc.dst + token) >> 2;
     uint w4 = pc.weight >> 2;
     for (uint i = id; i < n4; i += 128u) {
         s4[dst4 + i] = s4[src4 + i] * scale * params4[w4 + i];

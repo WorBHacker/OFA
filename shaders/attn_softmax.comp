@@ -1,0 +1,62 @@
+#version 460
+// Softmax over the attention scores of a batch, in place: every (token, head) row of raw
+// scores (dot products of query and key) is scaled and becomes the weights its values are
+// mixed with. One workgroup of 64 invocations per row; the largest score and the sum are
+// gathered in shared memory by halving.
+// Workgroups: y = heads, z = tokens.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+
+layout(push_constant) uniform Push {
+    uint scores;
+    uint row;
+    uint first_pos;  // position of the first token
+    uint n_head;
+    float scale;     // what the raw scores are multiplied by: 1 / sqrt(head size)
+} pc;
+
+shared float highest[64];
+shared float total[64];
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint head = gl_WorkGroupID.y;
+    uint token = gl_WorkGroupID.z;
+    uint n = pc.first_pos + token + 1u;
+    uint base = pc.scores + (token * pc.n_head + head) * pc.row;
+
+    float top = -3.0e38;
+    for (uint i = id; i < n; i += 64u) {
+        top = max(top, s[base + i]);
+    }
+    highest[id] = top;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1) {
+        if (id < stride) {
+            highest[id] = max(highest[id], highest[id + stride]);
+        }
+        barrier();
+    }
+    top = highest[0];
+
+    float sum = 0.0;
+    for (uint i = id; i < n; i += 64u) {
+        float weight = exp((s[base + i] - top) * pc.scale);
+        s[base + i] = weight;
+        sum += weight;
+    }
+    total[id] = sum;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1) {
+        if (id < stride) {
+            total[id] += total[id + stride];
+        }
+        barrier();
+    }
+    sum = total[0];
+    for (uint i = id; i < n; i += 64u) {
+        s[base + i] /= sum;
+    }
+}

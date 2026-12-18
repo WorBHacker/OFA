@@ -2,6 +2,8 @@
 // Rotary position encoding in place: element i of every head is paired with element
 // i + head_dim/2 and the pair is rotated. The cosines and sines of the position come from a
 // table computed on the processor, so both sides use exactly the same numbers.
+// A batch is one row of workgroups per token: token t's vector starts t * stride after the
+// first token's and is rotated for the position t after the first token's.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -13,8 +15,9 @@ layout(push_constant) uniform Push {
     uint off;       // first head
     uint heads;
     uint head_dim;
-    uint table;     // this position's (cos, sin) pairs in the parameter buffer
+    uint table;     // the first position's (cos, sin) pairs in the parameter buffer
     uint in_cache;  // 1: the vector lives in the key/value cache, 0: in the state
+    uint stride;
 } pc;
 
 void main() {
@@ -23,11 +26,13 @@ void main() {
     if (idx >= pc.heads * half_dim) {
         return;
     }
+    uint token = gl_GlobalInvocationID.y;
     uint head = idx / half_dim;
     uint i = idx % half_dim;
-    float c = params[pc.table + 2u * i];
-    float sn = params[pc.table + 2u * i + 1u];
-    uint a = pc.off + head * pc.head_dim + i;
+    uint entry = pc.table + token * pc.head_dim + 2u * i;  // head_dim floats per position
+    float c = params[entry];
+    float sn = params[entry + 1u];
+    uint a = pc.off + token * pc.stride + head * pc.head_dim + i;
     uint b = a + half_dim;
     if (pc.in_cache != 0u) {
         float x0 = cache[a];

@@ -31,6 +31,14 @@ pub struct RunOptions {
     pub profile: bool,
     /// Print this many most likely tokens with their probabilities at every step (0 = off).
     pub top: usize,
+    /// The most prompt tokens to put through the layers together; None for the default,
+    /// 1 to feed the prompt one token at a time.
+    pub batch: Option<usize>,
+    /// The batch kernel variant to use for every matrix, (tokens, rows) per thread; None for
+    /// the engine's own choice. A testing knob.
+    pub batch_kernel: Option<(u32, u32)>,
+    /// Measure the batch kernel for this card before the prompt, however short the prompt is.
+    pub tune: bool,
 }
 
 /// The ChatML wrapping the Qwen instruct models were trained with.
@@ -169,9 +177,16 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         };
         let info = devices.get(index).ok_or_else(|| format!("there is no device {index}"))?;
         eprintln!("device: [{index}] {} ({})", info.name, info.vendor());
-        let segment = opts.segment_mb.map_or(crate::engine::SEGMENT_BYTES, |mb| (mb as u64) << 20);
+        let mut engine_opts = crate::engine::EngineOptions::default();
+        if let Some(mb) = opts.segment_mb {
+            engine_opts.segment_bytes = (mb as u64) << 20;
+        }
+        if let Some(batch) = opts.batch {
+            engine_opts.batch = batch;
+        }
+        engine_opts.gemm_variant = opts.batch_kernel;
         let load_started = Instant::now();
-        let mut engine = crate::engine::GpuEngine::new(gpu, info, &gguf, &cfg, n_ctx, segment)?;
+        let mut engine = crate::engine::GpuEngine::new(gpu, info, &gguf, &cfg, n_ctx, engine_opts)?;
         eprintln!("weights on the device in {:.1} s", load_started.elapsed().as_secs_f64());
         let tune_started = Instant::now();
         let tuned = engine.tune_gemv()?;
@@ -194,6 +209,47 @@ pub fn run(opts: &RunOptions) -> Res<()> {
                 );
             }
         }
+        let thorough = opts.tune || prompt.len() >= crate::engine::TUNE_WORTH_TOKENS;
+        if engine.batch() > 0 && (thorough || prompt.len() >= crate::engine::TUNE_QUICK_TOKENS) {
+            let tune_started = Instant::now();
+            let tuning = engine.tune_gemm(thorough)?;
+            let tuned = &tuning.shapes;
+            if !tuned.is_empty() {
+                eprintln!(
+                    "batch kernel {} for this card in {:.2} s ({} matrix shapes, batches of {})",
+                    if thorough { "tuned" } else { "chosen" },
+                    tune_started.elapsed().as_secs_f64(),
+                    tuned.len(),
+                    engine.batch()
+                );
+            }
+            if opts.profile {
+                for t in tuned {
+                    let tried: Vec<String> = t.tried.iter().map(|(v, ms)| format!("{}x{} {ms:.3}", v.0, v.1)).collect();
+                    let pieces: Vec<String> = t.tried_pieces.iter().map(|(p, ms)| format!("{p}: {ms:.3}")).collect();
+                    let pieces = if pieces.is_empty() { String::new() } else { format!("; pieces {}", pieces.join(", ")) };
+                    eprintln!(
+                        "  {:<5} {:>7} x {:<6} {:>2} tokens x {} rows per thread, rows in {:>2} piece(s)   (ms: {}{pieces})",
+                        t.format.name(),
+                        t.rows,
+                        t.cols,
+                        t.variant.0,
+                        t.variant.1,
+                        t.pieces,
+                        tried.join(", ")
+                    );
+                }
+                if let Some(trial) = &tuning.trial {
+                    eprintln!(
+                        "  the first {} layer(s) as a prompt runs them: {:.1} ms with the kernels the search found, {:.1} ms with the quick choice; the {} stay",
+                        trial.layers,
+                        trial.searched_ms,
+                        trial.quick_ms,
+                        if trial.quick_ms < trial.searched_ms { "quick choice's" } else { "search's" }
+                    );
+                }
+            }
+        }
         Some(engine)
     };
     if opts.cpu {
@@ -202,15 +258,20 @@ pub fn run(opts: &RunOptions) -> Res<()> {
 
     let mut worst_gap = 0f32;
     let mut disagreements = 0usize;
-    let mut step = |token: u32, want_logits: bool| -> Res<Option<Vec<f32>>> {
-        let expected = match reference.as_mut() {
-            Some(cpu) => cpu.step(token, want_logits)?,
-            None => None,
-        };
+    // Feeds tokens and returns the scores for the token after the last one. The GPU takes a
+    // prompt in batches; the processor reference always goes one token at a time, so a
+    // comparison of the two also checks the batched path against the plain one.
+    let mut feed = |tokens: &[u32]| -> Res<Option<Vec<f32>>> {
+        let mut expected = None;
+        if let Some(cpu) = reference.as_mut() {
+            for (i, token) in tokens.iter().enumerate() {
+                expected = cpu.step(*token, i + 1 == tokens.len())?;
+            }
+        }
         let Some(gpu) = gpu_engine.as_mut() else {
             return Ok(expected);
         };
-        let got = gpu.step(token, want_logits)?;
+        let got = gpu.feed(tokens, true)?;
         if let (Some(got), Some(expected)) = (&got, &expected) {
             let gap = got.iter().zip(expected).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d > m || d.is_nan() { d } else { m });
             if gap.is_nan() || gap > worst_gap {
@@ -225,10 +286,7 @@ pub fn run(opts: &RunOptions) -> Res<()> {
 
     // the prompt: only the last token's scores are needed
     let prompt_started = Instant::now();
-    let mut logits = None;
-    for (i, token) in prompt.iter().enumerate() {
-        logits = step(*token, i + 1 == prompt.len())?;
-    }
+    let mut logits = feed(&prompt)?;
     let prompt_time = prompt_started.elapsed();
 
     let mut stream = Stream { pending: Vec::new() };
@@ -253,7 +311,7 @@ pub fn run(opts: &RunOptions) -> Res<()> {
             stopped_by = "a full context";
             break;
         }
-        logits = step(next, true)?;
+        logits = feed(&[next])?;
     }
     let generation_time = generation_started.elapsed();
 
@@ -275,18 +333,33 @@ pub fn run(opts: &RunOptions) -> Res<()> {
     );
     if opts.profile {
         if let Some(engine) = gpu_engine.as_mut() {
-            let report = engine.profile(25)?;
-            let sum: f64 = report.stages.iter().map(|(_, ms)| ms).sum();
-            eprintln!(
-                "time of one token at position {}, each stage measured alone (median of 25; \
-                 {:.0} microseconds of submission cost removed):",
-                report.position, report.empty_us
-            );
-            for (label, ms) in &report.stages {
-                eprintln!("  {:<42} {:>8.3} ms {:>5.1}%", label, ms, ms / sum.max(1e-12) * 100.0);
+            let print = |report: &crate::engine::ProfileReport, repeats: usize| {
+                let sum: f64 = report.stages.iter().map(|(_, ms)| ms).sum();
+                let what = if report.tokens == 1 {
+                    format!("one token at position {}", report.position)
+                } else {
+                    format!("a batch of {} prompt tokens starting at position {}", report.tokens, report.position)
+                };
+                eprintln!(
+                    "time of {what}, each stage measured alone (median of {repeats}; \
+                     {:.0} microseconds of submission cost removed):",
+                    report.empty_us
+                );
+                for (label, ms) in &report.stages {
+                    eprintln!("  {:<42} {:>9.3} ms {:>5.1}%", label, ms, ms / sum.max(1e-12) * 100.0);
+                }
+                eprintln!("  {:<42} {:>9.3} ms", "sum of the stages", sum);
+                let rate = report.tokens as f64 / (report.total_ms / 1e3).max(1e-12);
+                let whole = match report.submissions {
+                    1 => "all of it in one submission".to_string(),
+                    count => format!("all of it in {count} submissions"),
+                };
+                eprintln!("  {:<42} {:>9.3} ms  ({rate:.0} tokens/s)", whole, report.total_ms);
+            };
+            print(&engine.profile(25)?, 25);
+            if let Some(report) = engine.profile_batch(engine.batch(), 7)? {
+                print(&report, 7);
             }
-            eprintln!("  {:<42} {:>8.3} ms", "sum of the stages", sum);
-            eprintln!("  {:<42} {:>8.3} ms", "whole token in one submission", report.token_ms);
         }
     }
     if opts.verify && !opts.cpu {

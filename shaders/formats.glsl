@@ -11,6 +11,13 @@
 //   part_dot(b, part, xo)      dot product of one part of the block at word b with the state,
 //                              where xo is the position of the block's first value in the state
 //   block_elem(b, j)           weight j of one block
+// A shader that multiplies a batch of tokens (gemm.comp) defines TQ, RB and X_STRIDE and declares
+//   vec4 acc[RB][TQ]   one sum per row and token, four tokens to a vector
+// before including this file, and gets
+//   block_accum(b, xo)         adds to acc, for each of RB rows and each of the 4 * TQ tokens,
+//                              the dot product of the row's block at word b[row] with that
+//                              token's values; xo is where the first token's values for this
+//                              block start, token t's are t * X_STRIDE further on
 // The arithmetic follows ggml's dequantization, so the values are the ones llama.cpp uses.
 
 uvec4 bytes4(uint v) {
@@ -35,6 +42,23 @@ float hsum(vec4 v) {
     return v.x + v.y + v.z + v.w;
 }
 
+#ifdef TQ
+// Four unpacked weights of each of the RB rows, times the four values at o of every token of
+// the group. The inputs are read once and used for all the rows.
+void accum(vec4 wv[RB], uint o) {
+    for (uint q = 0u; q < TQ; ++q) {
+        vec4 x0 = x4(o);
+        vec4 x1 = x4(o + X_STRIDE);
+        vec4 x2 = x4(o + 2u * X_STRIDE);
+        vec4 x3 = x4(o + 3u * X_STRIDE);
+        for (uint r = 0u; r < RB; ++r) {
+            acc[r][q] += vec4(dot(wv[r], x0), dot(wv[r], x1), dot(wv[r], x2), dot(wv[r], x3));
+        }
+        o += 4u * X_STRIDE;
+    }
+}
+#endif
+
 #if defined(FMT_F32)
 
 const uint BLOCK_ELEMS = 4u;
@@ -48,6 +72,16 @@ float part_dot(uint b, uint part, uint xo) {
 float block_elem(uint b, uint j) {
     return uintBitsToFloat(w[b + j]);
 }
+
+#ifdef TQ
+void block_accum(uint b[RB], uint xo) {
+    vec4 wv[RB];
+    for (uint r = 0u; r < RB; ++r) {
+        wv[r] = uintBitsToFloat(uvec4(w[b[r]], w[b[r] + 1u], w[b[r] + 2u], w[b[r] + 3u]));
+    }
+    accum(wv, xo);
+}
+#endif
 
 #elif defined(FMT_F16)
 
@@ -63,6 +97,16 @@ float block_elem(uint b, uint j) {
     vec2 pair = unpackHalf2x16(w[b + (j >> 1)]);
     return (j & 1u) == 0u ? pair.x : pair.y;
 }
+
+#ifdef TQ
+void block_accum(uint b[RB], uint xo) {
+    vec4 wv[RB];
+    for (uint r = 0u; r < RB; ++r) {
+        wv[r] = vec4(unpackHalf2x16(w[b[r]]), unpackHalf2x16(w[b[r] + 1u]));
+    }
+    accum(wv, xo);
+}
+#endif
 
 #elif defined(FMT_Q4_0)
 
@@ -86,6 +130,23 @@ float block_elem(uint b, uint j) {
     uint q = j < 16u ? (by & 0xFu) : (by >> 4);
     return float(int(q) - 8) * uintBitsToFloat(w[b]);
 }
+
+#ifdef TQ
+void block_accum(uint b[RB], uint xo) {
+    for (uint k = 0u; k < 4u; ++k) {
+        vec4 lo[RB];
+        vec4 hi[RB];
+        for (uint r = 0u; r < RB; ++r) {
+            float d = uintBitsToFloat(w[b[r]]);
+            uvec4 by = bytes4(w[b[r] + 1u + k]);
+            lo[r] = vec4(ivec4(by & 0xFu) - 8) * d;
+            hi[r] = vec4(ivec4(by >> 4) - 8) * d;
+        }
+        accum(lo, xo + k * 4u);
+        accum(hi, xo + 16u + k * 4u);
+    }
+}
+#endif
 
 #elif defined(FMT_Q5_0)
 
@@ -115,6 +176,26 @@ float block_elem(uint b, uint j) {
     return float(int(nibble | (top << 4)) - 16) * uintBitsToFloat(w[b]);
 }
 
+#ifdef TQ
+void block_accum(uint b[RB], uint xo) {
+    for (uint k = 0u; k < 4u; ++k) {
+        vec4 lo[RB];
+        vec4 hi[RB];
+        for (uint r = 0u; r < RB; ++r) {
+            float d = uintBitsToFloat(w[b[r]]);
+            uint fifth = w[b[r] + 1u];
+            uvec4 by = bytes4(w[b[r] + 2u + k]);
+            uvec4 top_lo = (uvec4(fifth >> (k * 4u)) >> uvec4(0u, 1u, 2u, 3u)) & 1u;
+            uvec4 top_hi = (uvec4(fifth >> (16u + k * 4u)) >> uvec4(0u, 1u, 2u, 3u)) & 1u;
+            lo[r] = vec4(ivec4((by & 0xFu) | (top_lo << 4)) - 16) * d;
+            hi[r] = vec4(ivec4((by >> 4) | (top_hi << 4)) - 16) * d;
+        }
+        accum(lo, xo + k * 4u);
+        accum(hi, xo + 16u + k * 4u);
+    }
+}
+#endif
+
 #elif defined(FMT_Q8_0)
 
 // word 0: scale; words 1-8: 32 signed bytes; value = q * scale
@@ -133,6 +214,18 @@ float part_dot(uint b, uint part, uint xo) {
 float block_elem(uint b, uint j) {
     return float(signed_bytes4(w[b + 1u + (j >> 2)])[j & 3u]) * uintBitsToFloat(w[b]);
 }
+
+#ifdef TQ
+void block_accum(uint b[RB], uint xo) {
+    for (uint k = 0u; k < 8u; ++k) {
+        vec4 wv[RB];
+        for (uint r = 0u; r < RB; ++r) {
+            wv[r] = vec4(signed_bytes4(w[b[r] + 1u + k])) * uintBitsToFloat(w[b[r]]);
+        }
+        accum(wv, xo + k * 4u);
+    }
+}
+#endif
 
 #elif defined(FMT_Q4_K)
 
@@ -194,6 +287,39 @@ float block_elem(uint b, uint j) {
     return dd.x * sc * float(q) - dd.y * mn;
 }
 
+#ifdef TQ
+void block_accum(uint b[RB], uint xo) {
+    for (uint g = 0u; g < 4u; ++g) {
+        float d0[RB];
+        float m0[RB];
+        float d1[RB];
+        float m1[RB];
+        for (uint r = 0u; r < RB; ++r) {
+            vec2 dd = unpackHalf2x16(w[b[r]]);  // d, dmin
+            float sc0, mn0, sc1, mn1;
+            scale_min(b[r], g * 2u, sc0, mn0);
+            scale_min(b[r], g * 2u + 1u, sc1, mn1);
+            d0[r] = dd.x * sc0;
+            m0[r] = dd.y * mn0;
+            d1[r] = dd.x * sc1;
+            m1[r] = dd.y * mn1;
+        }
+        uint xg = xo + g * 64u;
+        for (uint k = 0u; k < 8u; ++k) {
+            vec4 lo[RB];
+            vec4 hi[RB];
+            for (uint r = 0u; r < RB; ++r) {
+                uvec4 by = bytes4(w[b[r] + 4u + g * 8u + k]);
+                lo[r] = vec4(by & 0xFu) * d0[r] - m0[r];
+                hi[r] = vec4(by >> 4) * d1[r] - m1[r];
+            }
+            accum(lo, xg + k * 4u);
+            accum(hi, xg + 32u + k * 4u);
+        }
+    }
+}
+#endif
+
 #elif defined(FMT_Q6_K)
 
 // word 0: scale d; words 1-4: 16 signed sub-scales, one per 16 values; words 5-36: 128 bytes of
@@ -247,6 +373,51 @@ float block_elem(uint b, uint j) {
     int q = int(nibble | (((high >> (quarter * 2u)) & 3u) << 4)) - 32;
     return uintBitsToFloat(w[b]) * subscale(b, half_index * 8u + (l >> 4) + quarter * 2u) * float(q);
 }
+
+#ifdef TQ
+void block_accum(uint b[RB], uint xo) {
+    for (uint p = 0u; p < 4u; ++p) {
+        uint half_index = p >> 1;
+        uint run = p & 1u;
+        uint sc = half_index * 8u + run;
+        float d0[RB];
+        float d1[RB];
+        float d2[RB];
+        float d3[RB];
+        for (uint r = 0u; r < RB; ++r) {
+            float d = uintBitsToFloat(w[b[r]]);
+            d0[r] = d * subscale(b[r], sc);
+            d1[r] = d * subscale(b[r], sc + 2u);
+            d2[r] = d * subscale(b[r], sc + 4u);
+            d3[r] = d * subscale(b[r], sc + 6u);
+        }
+        uint xp = xo + half_index * 128u;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint lw = run * 4u + k;
+            uint l = lw * 4u;
+            vec4 v0[RB];
+            vec4 v1[RB];
+            vec4 v2[RB];
+            vec4 v3[RB];
+            for (uint r = 0u; r < RB; ++r) {
+                uint lo = b[r] + 5u + half_index * 16u;
+                uint hi = b[r] + 37u + half_index * 8u;
+                uvec4 A = bytes4(w[lo + lw]);
+                uvec4 B = bytes4(w[lo + 8u + lw]);
+                uvec4 H = bytes4(w[hi + lw]);
+                v0[r] = vec4(ivec4((A & 0xFu) | ((H & 3u) << 4)) - 32) * d0[r];
+                v1[r] = vec4(ivec4((B & 0xFu) | (((H >> 2) & 3u) << 4)) - 32) * d1[r];
+                v2[r] = vec4(ivec4((A >> 4) | (((H >> 4) & 3u) << 4)) - 32) * d2[r];
+                v3[r] = vec4(ivec4((B >> 4) | (((H >> 6) & 3u) << 4)) - 32) * d3[r];
+            }
+            accum(v0, xp + l);
+            accum(v1, xp + 32u + l);
+            accum(v2, xp + 64u + l);
+            accum(v3, xp + 96u + l);
+        }
+    }
+}
+#endif
 
 #else
 #error no weight format selected

@@ -5,11 +5,14 @@
 //! results are compared with the processor's unpacking of the same bytes. Several matrix shapes
 //! are tried, each with every number of invocations per row the engine's tuner may pick,
 //! because the matrix-times-vector shader splits rows and lays its workgroups out differently
-//! for each. This tests packing and every shader variant on a device without needing a model
-//! that happens to use them all.
+//! for each. The matrix-times-batch shader is checked the same way: every variant the tuner
+//! may pick multiplies the matrix by a batch of vectors, in one dispatch and in several.
+//! This tests packing and every shader variant on a device without needing a model that
+//! happens to use them all.
 
 use crate::engine::{
-    DST_IS_CACHE, GEMV_THREAD_CHOICES, HAS_BIAS, MAX_GROUPS_X, embed_shader, gemv_groups, gemv_max_threads, gemv_shader,
+    ADD_TO_DST, DST_IS_CACHE, GEMM_VARIANTS, GEMV_THREAD_CHOICES, HAS_BIAS, MAX_GROUPS_X, embed_shader, gemm_groups,
+    gemm_piece, gemm_shader, gemv_groups, gemv_max_threads, gemv_shader,
 };
 use crate::gguf::TensorType;
 use crate::gpu::{Device, Gpu, Res};
@@ -187,6 +190,92 @@ fn check_format(dev: &Device, ty: TensorType, shape: &Shape, threads: u32, rng: 
     Ok((product_error, row_error))
 }
 
+/// Tokens in the batch the matrix-times-batch shader is checked with: not a multiple of any
+/// group size, so every variant has a group that is only partly real.
+const BATCH_TOKENS: usize = 21;
+/// Room for a whole number of groups of the largest variant.
+const BATCH_ROOM: usize = 32;
+
+/// Largest error, relative to its magnitude, of the product of a random matrix with a batch of
+/// random vectors, for one variant of the batch shader over every shape, in one dispatch and
+/// in `pieces` dispatches. Each product is computed twice: plain into the state, and with a
+/// bias into the cache.
+fn check_batch(dev: &Device, ty: TensorType, variant: (u32, u32), rng: &mut Rng) -> Res<f64> {
+    let layout = pack::layout(ty).ok_or("no device layout")?;
+    let gemm = dev.pipeline(gemm_shader(ty, variant).ok_or("no shader")?, &[], 4, None, 48, 1)?;
+    let mut worst = 0f64;
+    let mut run_shape = |shape: &Shape, pieces: u32| -> Res<()> {
+        let (rows, cols) = (shape.rows, shape.cols);
+        let raw = random_raw(ty, rows * cols, rng);
+        let expect = dequantize(ty, &raw, rows * cols)?;
+        let packed = pack::pack(ty, &raw, rows * cols)?;
+        let bias: Vec<f32> = (0..rows).map(|_| rng.unit()).collect();
+        // the state holds the batch's inputs, then its products; whatever is not a real input
+        // or is not written stays NaN, so a token past the end must not leak into a result
+        let (x_at, y_at) = (0, BATCH_ROOM * cols);
+        let mut initial = vec![f32::NAN; BATCH_ROOM * (cols + rows)];
+        for v in &mut initial[..BATCH_TOKENS * cols] {
+            *v = rng.unit();
+        }
+        let weights = dev.card_buffer(packed.len() as u64 * 4)?;
+        let params = dev.card_buffer(rows as u64 * 4)?;
+        let state = dev.card_buffer(initial.len() as u64 * 4)?;
+        let cache = dev.card_buffer((BATCH_ROOM * rows) as u64 * 4)?;
+        let result: Res<(Vec<f32>, Vec<f32>)> = (|| {
+            dev.upload_words(&weights, 0, &packed)?;
+            dev.upload(&params, float_bytes(&bias))?;
+            dev.upload(&state, float_bytes(&initial))?;
+            dev.upload(&cache, float_bytes(&vec![f32::NAN; BATCH_ROOM * rows]))?;
+            dev.bind(&gemm, 0, &[&weights, &params, &state, &cache]);
+            let blocks = cols as u32 / layout.elems;
+            let (r, c, n) = (rows as u32, cols as u32, BATCH_TOKENS as u32);
+            let groups = gemm_groups(n, r, variant);
+            for piece in 0..pieces {
+                let (first, count) = gemm_piece(blocks, pieces, piece);
+                let (plain, biased) =
+                    if piece == 0 { (0, HAS_BIAS | DST_IS_CACHE) } else { (ADD_TO_DST, ADD_TO_DST | DST_IS_CACHE) };
+                dev.record(|rec| {
+                    rec.dispatch(&gemm, 0, &words(&[0, x_at as u32, c, y_at as u32, r, 0, r, blocks, plain, n, first, count]), groups);
+                    rec.dispatch(&gemm, 0, &words(&[0, x_at as u32, c, 0, r, 0, r, blocks, biased, n, first, count]), groups);
+                })?;
+            }
+            Ok((floats(&dev.download(&state)?), floats(&dev.download(&cache)?)))
+        })();
+        for buffer in [weights, params, state, cache] {
+            dev.free(buffer);
+        }
+        let (state_out, cache_out) = result?;
+        for t in 0..BATCH_TOKENS {
+            let x = &initial[t * cols..(t + 1) * cols];
+            for r in 0..rows {
+                let row = &expect[r * cols..(r + 1) * cols];
+                let (mut sum, mut magnitude) = (0f64, 0f64);
+                for (wv, xv) in row.iter().zip(x) {
+                    let product = *wv as f64 * *xv as f64;
+                    sum += product;
+                    magnitude += product.abs();
+                }
+                let got = [(state_out[y_at + t * rows + r] as f64, sum), (cache_out[t * rows + r] as f64, sum + bias[r] as f64)];
+                for (got, want) in got {
+                    let error = (got - want).abs() / magnitude.max(1e-30);
+                    worst = if error.is_finite() { worst.max(error) } else { f64::INFINITY };
+                }
+            }
+        }
+        Ok(())
+    };
+    let mut result = Ok(());
+    for shape in &SHAPES[..2] {
+        for pieces in [1, 3] {
+            if result.is_ok() {
+                result = run_shape(shape, pieces);
+            }
+        }
+    }
+    dev.destroy(gemm);
+    result.map(|()| worst)
+}
+
 pub fn run(gpu: &Gpu, only: Option<usize>) -> Res<()> {
     let devices = gpu.devices()?;
     let mut failures = 0usize;
@@ -252,6 +341,39 @@ pub fn run(gpu: &Gpu, only: Option<usize>) -> Res<()> {
                         failures += 1;
                         println!("  {:<6} {:<12} {:>13} could not run: {e}", ty.name(), shape.what, size);
                     }
+                }
+            }
+            // the batch shader: every variant, over the first two shapes, in one dispatch and in three
+            let (mut product, mut error) = (0f64, None);
+            for variant in GEMM_VARIANTS {
+                match check_batch(&dev, ty, variant, &mut rng) {
+                    Ok(p) => product = if p.is_finite() { product.max(p) } else { f64::INFINITY },
+                    Err(e) => {
+                        error = Some(format!("{} tokens x {} rows: {e}", variant.0, variant.1));
+                        break;
+                    }
+                }
+            }
+            match error {
+                None => {
+                    let pass = product <= 1e-5;
+                    if !pass {
+                        failures += 1;
+                    }
+                    println!(
+                        "  {:<6} {:<12} {:>13} {:>9} {:>15.1e} {:>12}  {}",
+                        ty.name(),
+                        "batch of 21",
+                        "both shapes",
+                        format!("{} kinds", GEMM_VARIANTS.len()),
+                        product,
+                        "",
+                        if pass { "ok" } else { "FAILED" }
+                    );
+                }
+                Some(e) => {
+                    failures += 1;
+                    println!("  {:<6} {:<12} could not run: {e}", ty.name(), "batch of 21");
                 }
             }
         }

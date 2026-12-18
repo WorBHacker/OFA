@@ -1,0 +1,44 @@
+#version 460
+// Attention output for a batch of tokens: the stored values of every position up to the
+// token's own, weighted by that token's attention weights (attn_softmax.comp). One invocation
+// computes four neighbouring output elements.
+// Workgroups: x = output elements in fours, y = tokens. head_dim, kv_dim and the offsets must
+// be multiples of 4.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 2, std430) readonly buffer State { float s[]; };
+layout(set = 0, binding = 2, std430) buffer State4 { vec4 s4[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Cache4 { vec4 cache4[]; };
+
+layout(push_constant) uniform Push {
+    uint weights;    // the attention weights: for every token, one row of `row` per head
+    uint row;
+    uint values;     // this layer's values in the cache
+    uint dst;        // the first token's output in the state
+    uint dst_stride;
+    uint first_pos;  // position of the first token
+    uint head_dim;
+    uint kv_dim;
+    uint group;
+    uint n_head;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x * 4u;
+    uint token = gl_GlobalInvocationID.y;
+    if (i >= pc.n_head * pc.head_dim) {
+        return;
+    }
+    uint head = i / pc.head_dim;
+    uint d = i - head * pc.head_dim;
+    uint wo = pc.weights + (token * pc.n_head + head) * pc.row;
+    uint vo = (pc.values + (head / pc.group) * pc.head_dim + d) >> 2;
+    uint step = pc.kv_dim >> 2;
+    uint n = pc.first_pos + token + 1u;
+    vec4 acc = vec4(0.0);
+    for (uint t = 0u; t < n; ++t) {
+        acc += s[wo + t] * cache4[vo + t * step];
+    }
+    s4[(pc.dst + token * pc.dst_stride + i) >> 2] = acc;
+}

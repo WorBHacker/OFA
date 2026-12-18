@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// One linear layer for a batch of tokens: Y = X * W^T (+ bias).
+//
+// This is what makes a prompt cheap. For one token the cost of a layer is reading the weights
+// (gemv.comp); here an invocation takes one row of W, unpacks every four weights once and
+// multiplies them by the same four inputs of TOKENS tokens, so the weights are read and
+// unpacked once for all of them. It takes RB rows at a time, so that the inputs are read once
+// for all of those rows too. Plain float arithmetic only: it runs on every device.
+//
+// The inputs of token t start t * x_stride after the first token's, the outputs t * dst_stride
+// after the first token's. Workgroups: x = groups of TOKENS tokens, y = 64 * RB rows each.
+// Tokens past the end of the batch are computed from whatever lies in the state and not
+// stored, so the state must hold a whole number of token groups.
+//
+// A dispatch may take only a part of every row (first_block, n_blocks). A matrix with long
+// rows is multiplied in several such dispatches, each adding to the result of the one before,
+// so that the inputs one dispatch reads stay small enough for the card's cache.
+//
+// With HEADS the same kernel computes attention scores, which are the same kind of product:
+// the "matrix" is the stored keys, one row per position, and the inputs are the queries of the
+// batch. The weights binding then points at the key/value cache and the shader is compiled
+// for plain 32-bit floats. Workgroup z is the query head: it picks the stored head to read,
+// the part of the query and the row of scores. A token never needs the positions after its
+// own, so rows past the last token of a group are skipped.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+// the same buffer read four values at a time (every vector in the state starts at a multiple of 4)
+layout(set = 0, binding = 2, std430) readonly buffer State4 { vec4 s4[]; };
+layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
+
+// token quads and rows per invocation
+#ifndef TQ
+#define TQ 4
+#endif
+#ifndef RB
+#define RB 1
+#endif
+const uint TOKENS = 4u * TQ;
+
+const uint HAS_BIAS = 1u;
+const uint ADD_TO_DST = 2u;
+const uint DST_IS_CACHE = 4u;
+
+layout(push_constant) uniform Push {
+    uint mat;         // first word of the matrix
+    uint x;           // the first token's input vector in the state
+    uint x_stride;    // a multiple of 4
+    uint dst;         // the first token's output
+    uint dst_stride;
+    uint bias;        // offset in the parameter buffer
+    uint rows;
+    uint blocks;      // blocks per row
+    uint flags;
+    uint tokens;      // tokens in the batch
+    uint first_block; // the part of every row to multiply: this block ...
+    uint n_blocks;    // ... and this many in all
+#ifdef HEADS
+    uint head_dim;
+    uint group;       // query heads per stored head
+    uint head_row;    // from one head's scores to the next head's
+    uint first_pos;   // position of the first token of the batch
+#endif
+} pc;
+
+#define X_STRIDE pc.x_stride
+// one sum per row and token of the invocation, four tokens to a vector
+vec4 acc[RB][TQ];
+
+#include "formats.glsl"
+
+void main() {
+    uint first_row = (gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x) * RB;
+    uint first = gl_WorkGroupID.x * TOKENS;
+    if (first_row >= pc.rows) {
+        return;
+    }
+#ifdef HEADS
+    if (first_row > pc.first_pos + min(first + TOKENS, pc.tokens) - 1u) {
+        return;
+    }
+    uint head = gl_WorkGroupID.z;
+    uint mat = pc.mat + (head / pc.group) * pc.head_dim;
+    uint x_first = pc.x + head * pc.head_dim;
+    uint dst_first = pc.dst + head * pc.head_row;
+#else
+    uint mat = pc.mat;
+    uint x_first = pc.x;
+    uint dst_first = pc.dst;
+#endif
+    // rows past the end of the matrix repeat its last row and are not stored
+    uint block[RB];
+    for (uint r = 0u; r < RB; ++r) {
+        block[r] = mat + (min(first_row + r, pc.rows - 1u) * pc.blocks + pc.first_block) * BLOCK_WORDS;
+        for (uint q = 0u; q < TQ; ++q) {
+            acc[r][q] = vec4(0.0);
+        }
+    }
+    uint xo = x_first + first * pc.x_stride + pc.first_block * BLOCK_ELEMS;
+    for (uint b = 0u; b < pc.n_blocks; ++b) {
+        block_accum(block, xo + b * BLOCK_ELEMS);
+        for (uint r = 0u; r < RB; ++r) {
+            block[r] += BLOCK_WORDS;
+        }
+    }
+
+    for (uint r = 0u; r < RB; ++r) {
+        uint row = first_row + r;
+        if (row >= pc.rows) {
+            break;
+        }
+        float bias = (pc.flags & HAS_BIAS) != 0u ? params[pc.bias + row] : 0.0;
+        for (uint q = 0u; q < TQ; ++q) {
+            for (uint c = 0u; c < 4u; ++c) {
+                uint t = first + q * 4u + c;
+                if (t >= pc.tokens) {
+                    continue;
+                }
+                float y = acc[r][q][c] + bias;
+                uint o = dst_first + t * pc.dst_stride + row;
+                bool add = (pc.flags & ADD_TO_DST) != 0u;
+                if ((pc.flags & DST_IS_CACHE) != 0u) {
+                    cache[o] = add ? cache[o] + y : y;
+                } else {
+                    s[o] = add ? s[o] + y : y;
+                }
+            }
+        }
+    }
+}

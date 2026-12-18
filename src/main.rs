@@ -38,11 +38,18 @@ options:
   --raw                feed the prompt as written, without the chat wrapping (run)
   --max-tokens <n>     stop after this many generated tokens, default 128 (run)
   --ctx <n>            context size in tokens, default 2048 (run)
+  --batch <n>          prompt tokens that go through the layers together, default 256;
+                       1 feeds the prompt one token at a time (run)
+  --tune               search for the fastest batch kernel on this card before the prompt,
+                       instead of the quick choice between two; done unasked for prompts of
+                       4096 tokens and more, where it pays (run)
+  --batch-kernel <t>x<r>  use this batch kernel for every matrix: t tokens (4, 8, 16, 32) by
+                       r rows (1, 2, 4) per thread, e.g. 16x2; for testing (run)
   --cpu                run on the processor reference instead of a GPU (run)
   --verify             run the processor reference alongside the GPU and compare every step (run)
   --ids                print token ids (run)
   --top <n>            print the n most likely tokens with probabilities at every step (run)
-  --profile            print where the GPU's time per token goes (run)
+  --profile            print where the GPU's time goes, for a token and for a batch of the prompt (run)
   --segment-mb <n>     target size of one weights buffer, default 1024; small values are for testing (run)
 ";
 
@@ -53,8 +60,9 @@ struct Args {
 }
 
 fn parse(args: Vec<String>) -> Result<Args, String> {
-    const WITH_VALUE: [&str; 6] = ["--device", "--prompt", "--max-tokens", "--ctx", "--top", "--segment-mb"];
-    const SWITCHES: [&str; 6] = ["--validate", "--raw", "--cpu", "--verify", "--ids", "--profile"];
+    const WITH_VALUE: [&str; 8] =
+        ["--device", "--prompt", "--max-tokens", "--ctx", "--top", "--segment-mb", "--batch", "--batch-kernel"];
+    const SWITCHES: [&str; 7] = ["--validate", "--raw", "--cpu", "--verify", "--ids", "--profile", "--tune"];
     let mut parsed = Args { positional: Vec::new(), flags: Vec::new(), values: Vec::new() };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -121,6 +129,16 @@ fn dispatch(args: &Args) -> Result<(), String> {
             top: args.number("--top")?.unwrap_or(0),
             segment_mb: args.number("--segment-mb")?,
             profile: args.flag("--profile"),
+            batch: args.number("--batch")?,
+            tune: args.flag("--tune"),
+            batch_kernel: match args.value("--batch-kernel") {
+                Some(text) => Some(
+                    text.split_once('x')
+                        .and_then(|(t, r)| Some((t.parse().ok()?, r.parse().ok()?)))
+                        .ok_or_else(|| format!("--batch-kernel needs <tokens>x<rows>, got \"{text}\""))?,
+                ),
+                None => None,
+            },
         }),
         Some(other) => Err(format!("unknown command {other}\n\n{USAGE}")),
         None => {

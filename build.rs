@@ -16,27 +16,29 @@ const SHADERS: &[(&str, &str, &[&str])] = &[
     ("gemm_coop.comp", "gemm_coop_f16_t1", &["TM=1", "TN=1"]),
     ("gemm_coop.comp", "gemm_coop_f16_t2", &["TM=2", "TN=2"]),
     ("gemm_coop.comp", "gemm_coop_f16_t4", &["TM=4", "TN=4"]),
-    // the model engine: one variant of the weight-reading shaders per weight format
-    ("embed.comp", "embed_f32", &["FMT_F32"]),
-    ("embed.comp", "embed_f16", &["FMT_F16"]),
-    ("embed.comp", "embed_q4_0", &["FMT_Q4_0"]),
-    ("embed.comp", "embed_q5_0", &["FMT_Q5_0"]),
-    ("embed.comp", "embed_q8_0", &["FMT_Q8_0"]),
-    ("embed.comp", "embed_q4_k", &["FMT_Q4_K"]),
-    ("embed.comp", "embed_q6_k", &["FMT_Q6_K"]),
-    ("gemv.comp", "gemv_f32", &["FMT_F32"]),
-    ("gemv.comp", "gemv_f16", &["FMT_F16"]),
-    ("gemv.comp", "gemv_q4_0", &["FMT_Q4_0"]),
-    ("gemv.comp", "gemv_q5_0", &["FMT_Q5_0"]),
-    ("gemv.comp", "gemv_q8_0", &["FMT_Q8_0"]),
-    ("gemv.comp", "gemv_q4_k", &["FMT_Q4_K"]),
-    ("gemv.comp", "gemv_q6_k", &["FMT_Q6_K"]),
     ("rmsnorm.comp", "rmsnorm", &[]),
     ("rope.comp", "rope", &[]),
     ("attn_scores.comp", "attn_scores", &[]),
     ("attn_mix.comp", "attn_mix", &[]),
+    ("attn_softmax.comp", "attn_softmax", &[]),
+    ("attn_mix_batch.comp", "attn_mix_batch", &[]),
     ("silu_mul.comp", "silu_mul", &[]),
 ];
+
+/// The weight formats the model engine reads: (name in file names, define for formats.glsl).
+const FORMATS: &[(&str, &str)] = &[
+    ("f32", "FMT_F32"),
+    ("f16", "FMT_F16"),
+    ("q4_0", "FMT_Q4_0"),
+    ("q5_0", "FMT_Q5_0"),
+    ("q8_0", "FMT_Q8_0"),
+    ("q4_k", "FMT_Q4_K"),
+    ("q6_k", "FMT_Q6_K"),
+];
+
+/// Variants of gemm.comp: (tokens, rows) one invocation multiplies at once.
+/// Must match GEMM_VARIANTS in src/engine.rs.
+const GEMM_VARIANTS: &[(u32, u32)] = &[(4, 1), (8, 1), (16, 1), (32, 1), (4, 2), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4)];
 
 fn compiler_name() -> &'static str {
     if cfg!(windows) { "glslangValidator.exe" } else { "glslangValidator" }
@@ -83,12 +85,39 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let shader_dir = Path::new("shaders");
 
-    for (source, name, defines) in SHADERS {
+    // (source file, output name, defines): the fixed list, then one variant of every
+    // weight-reading shader per weight format
+    let mut jobs: Vec<(String, String, Vec<String>)> = SHADERS
+        .iter()
+        .map(|(source, name, defines)| (source.to_string(), name.to_string(), defines.iter().map(|d| d.to_string()).collect()))
+        .collect();
+    for (format, define) in FORMATS {
+        jobs.push(("embed.comp".into(), format!("embed_{format}"), vec![define.to_string()]));
+        jobs.push(("gemv.comp".into(), format!("gemv_{format}"), vec![define.to_string()]));
+        for (tokens, rows) in GEMM_VARIANTS {
+            jobs.push((
+                "gemm.comp".into(),
+                format!("gemm_{format}_t{tokens}_r{rows}"),
+                vec![define.to_string(), format!("TQ={}", tokens / 4), format!("RB={rows}")],
+            ));
+        }
+    }
+
+    // attention scores of a batch: the same kernel reading the keys as a matrix of floats
+    for (tokens, rows) in GEMM_VARIANTS {
+        jobs.push((
+            "gemm.comp".into(),
+            format!("gemm_heads_t{tokens}_r{rows}"),
+            vec!["FMT_F32".to_string(), "HEADS".to_string(), format!("TQ={}", tokens / 4), format!("RB={rows}")],
+        ));
+    }
+
+    for (source, name, defines) in &jobs {
         let input = shader_dir.join(source);
         let output = out_dir.join(format!("{name}.spv"));
         let mut cmd = Command::new(&compiler);
         cmd.arg("-V").arg("--target-env").arg("vulkan1.3").arg("--quiet");
-        for define in *defines {
+        for define in defines {
             cmd.arg(format!("-D{define}"));
         }
         cmd.arg("-o").arg(&output).arg(&input);

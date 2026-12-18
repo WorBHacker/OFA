@@ -1,5 +1,10 @@
 //! The GPU engine: a model's weights and working state in device buffers, and one command
-//! buffer per token that walks through every layer.
+//! buffer per token, or per batch of prompt tokens, that walks through every layer.
+//!
+//! A prompt is known in advance, so its tokens go through the layers together: every matrix is
+//! read and unpacked once for a whole group of tokens (shaders/gemm.comp) instead of once per
+//! token. Generation feeds one token at a time (shaders/gemv.comp), where reading the weights
+//! is the cost.
 //!
 //! The weights stay in the compressed format of the model file. They are re-laid out into
 //! whole 32-bit words (src/pack.rs) and unpacked by the shader while it multiplies
@@ -7,9 +12,11 @@
 //! from the file to the card one at a time, so loading needs little system memory.
 //!
 //! Buffers, bound the same way for every shader:
-//!   0 weights - one of several segments holding the matrices (a shader sees one segment at a time)
+//!   0 weights - one of several segments holding the matrices (a shader sees one segment at a
+//!               time); for the attention scores of a batch, the cache: the keys are the matrix
 //!   1 params  - small 32-bit vectors: norm weights, biases, and the rotary sine/cosine table
-//!   2 state   - the working vectors of the current token, and its scores for the next token
+//!   2 state   - the working vectors of the current token and its scores for the next token,
+//!               then the same working vectors for every token of a batch
 //!   3 cache   - keys and values of every position seen so far, per layer
 //!
 //! Memory is planned before anything is allocated: the sizes are added up and compared with
@@ -23,8 +30,8 @@ use crate::pack;
 use crate::quant::dequantize;
 
 macro_rules! shader {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &'static [u8]
+    ($($part:expr),+) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $($part,)+ ".spv")) as &'static [u8]
     };
 }
 
@@ -42,6 +49,66 @@ pub fn gemv_shader(ty: TensorType) -> Option<&'static [u8]> {
     })
 }
 
+/// The variants of gemm.comp: (tokens, rows) one invocation multiplies at once. One shader
+/// per variant and weight format (GEMM_VARIANTS in build.rs). More tokens share the unpacking
+/// of the weights better, more rows share the reading of the inputs, and both leave the card
+/// fewer invocations to run side by side and need more registers; 32 tokens by 4 rows is left
+/// out because it ran several times slower than its neighbours on every card tried.
+pub const GEMM_VARIANTS: [(u32, u32); 10] =
+    [(4, 1), (8, 1), (16, 1), (32, 1), (4, 2), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4)];
+/// The most tokens one invocation of any variant takes: the state holds whole groups of this size.
+const GEMM_MAX_TOKENS: usize = 32;
+
+macro_rules! gemm_variants {
+    ($variant:expr, $prefix:literal) => {
+        gemm_variants!($variant, $prefix; (4, 1), (8, 1), (16, 1), (32, 1), (4, 2), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4))
+    };
+    ($variant:expr, $prefix:literal; $(($tokens:literal, $rows:literal)),+) => {
+        match $variant {
+            $(($tokens, $rows) => shader!($prefix, "_t", stringify!($tokens), "_r", stringify!($rows)),)+
+            _ => return None,
+        }
+    };
+}
+
+/// The matrix-times-batch shader for a weight format and a variant.
+pub fn gemm_shader(ty: TensorType, variant: (u32, u32)) -> Option<&'static [u8]> {
+    Some(match ty {
+        TensorType::F32 => gemm_variants!(variant, "gemm_f32"),
+        TensorType::F16 => gemm_variants!(variant, "gemm_f16"),
+        TensorType::Q4_0 => gemm_variants!(variant, "gemm_q4_0"),
+        TensorType::Q5_0 => gemm_variants!(variant, "gemm_q5_0"),
+        TensorType::Q8_0 => gemm_variants!(variant, "gemm_q8_0"),
+        TensorType::Q4K => gemm_variants!(variant, "gemm_q4_k"),
+        TensorType::Q6K => gemm_variants!(variant, "gemm_q6_k"),
+        TensorType::Q5K | TensorType::Other(_) => return None,
+    })
+}
+
+/// The attention-scores shader of a batch: gemm.comp reading the stored keys as its matrix.
+fn heads_shader(variant: (u32, u32)) -> Option<&'static [u8]> {
+    Some(gemm_variants!(variant, "gemm_heads"))
+}
+
+/// The variant of gemm.comp to use for `n` tokens when `tuned` was measured to be the fastest
+/// for a full batch of `full`. A smaller batch gives the card fewer invocations to run side by
+/// side, so it takes smaller groups of tokens; and no group needs to be larger than the batch.
+fn gemm_variant_for(tuned: (u32, u32), n: u32, full: u32) -> (u32, u32) {
+    let (mut tokens, mut rows) = tuned;
+    if n * 4 <= full {
+        tokens /= 2;
+    }
+    if n * 16 <= full {
+        tokens /= 2;
+    }
+    let holds_all = [4, 8, 16, 32].into_iter().find(|c| *c >= n).unwrap_or(32);
+    tokens = tokens.max(4).min(holds_all);
+    while !GEMM_VARIANTS.contains(&(tokens, rows)) && rows > 1 {
+        rows /= 2;
+    }
+    (tokens, rows)
+}
+
 /// The row-unpacking shader for a weight format.
 pub fn embed_shader(ty: TensorType) -> Option<&'static [u8]> {
     Some(match ty {
@@ -56,7 +123,7 @@ pub fn embed_shader(ty: TensorType) -> Option<&'static [u8]> {
     })
 }
 
-// flags of gemv.comp
+// flags of gemv.comp and gemm.comp
 pub const HAS_BIAS: u32 = 1;
 pub const ADD_TO_DST: u32 = 2;
 pub const DST_IS_CACHE: u32 = 4;
@@ -68,6 +135,69 @@ const RESERVE_BYTES: u64 = 256 << 20;
 pub const SEGMENT_BYTES: u64 = 1 << 30;
 /// Workgroups one dimension of a dispatch is guaranteed to take (Vulkan's minimum limit).
 pub const MAX_GROUPS_X: u32 = 65535;
+/// Prompt tokens that go through the layers together, unless the caller asks otherwise.
+/// Measured on a GeForce RTX 5080 and on Intel integrated graphics: 256 is 30-50% faster per
+/// token than 64, and 512 adds little.
+pub const DEFAULT_BATCH: usize = 256;
+/// A prompt of at least this many tokens is worth the thorough form of `GpuEngine::tune_gemm`.
+/// It costs about as much as one to several full batches, and on the two cards it was tried
+/// on it made the batches after it 0 to 15% faster, so a shorter prompt is better off with
+/// the quick form.
+pub const TUNE_WORTH_TOKENS: usize = 4096;
+/// A prompt of at least this many tokens is worth the quick form.
+pub const TUNE_QUICK_TOKENS: usize = 64;
+/// A batch expected to take longer than this is sent to the card in several submissions, each
+/// expected to take no longer, so that none keeps the card busy for long: Windows resets a
+/// card that does not answer for two seconds. No more submissions are made than that takes:
+/// on a GeForce RTX 5080 a batch of the 7B model in 56 submissions of half a layer took 9%
+/// longer than in one, and 35% longer with a kernel variant the card likes less.
+const SUBMISSION_MS: f64 = 400.0;
+/// The time of a batch is first guessed as this many times the matrix products `tune_gemm`
+/// timed one by one: the rest of a layer's work and the products' cost next to each other
+/// come on top.
+const BATCH_OVER_PRODUCTS: f64 = 1.25;
+/// A stretch of layers `tune_gemm` runs as a batch runs them, to compare two choices of
+/// kernels where it counts, is kept to about this long, and to this many layers.
+const TRIAL_MS: f64 = 200.0;
+const TRIAL_LAYERS: usize = 6;
+/// A larger kernel variant replaces a smaller one in the thorough search only when it is
+/// faster by more than this: timed alone the two are often level, and inside a batch the
+/// larger one is then the slower.
+const GEMM_CLEARLY_FASTER: f64 = 0.97;
+/// The variants of gemm.comp the attention scores of a batch may use (a full batch takes the
+/// last one), see `gemm_variant_for`.
+const HEADS_VARIANTS: [(u32, u32); 3] = [(4, 1), (8, 1), (16, 1)];
+/// The attention scores of a batch take one float per token, head and position. They are kept
+/// to about this many floats: a batch whose scores would take more goes through attention a
+/// few tokens at a time.
+const SCORE_FLOATS: u64 = 8 << 20;
+
+/// What the caller may choose about an engine.
+#[derive(Clone, Copy)]
+pub struct EngineOptions {
+    /// Target size of one weights segment (SEGMENT_BYTES unless testing).
+    pub segment_bytes: u64,
+    /// The most prompt tokens to put through the layers together; 0 or 1 feeds them one by one.
+    pub batch: usize,
+    /// The variant of gemm.comp to use for every matrix, one of GEMM_VARIANTS. None leaves
+    /// the choice to the engine: a first guess, and what `GpuEngine::tune_gemm` measures.
+    pub gemm_variant: Option<(u32, u32)>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self { segment_bytes: SEGMENT_BYTES, batch: DEFAULT_BATCH, gemm_variant: None }
+    }
+}
+
+/// The batch kernel variant used until something is measured: on a GeForce RTX 5080 and on
+/// Intel integrated graphics it was the fastest or within a fifth of the fastest for every
+/// matrix shape of the models tried.
+const GEMM_GUESS: (u32, u32) = (16, 2);
+/// A variant that asks little of a card: few sums to keep in registers. The quick form of
+/// `GpuEngine::tune_gemm` times it against the guess, because a variant too large for a card's
+/// registers runs several times slower there, and which ones are too large differs by card.
+const GEMM_MODEST: (u32, u32) = (8, 1);
 
 /// The numbers of invocations that may share one row in gemv.comp: powers of two up to the
 /// workgroup size.
@@ -93,6 +223,23 @@ pub fn gemv_groups(rows: u32, threads: u32, max_x: u32) -> (u32, u32, u32) {
     (x, total.div_ceil(x), 1)
 }
 
+/// The workgroups of a matrix-times-batch product: x = groups of tokens, y = 64 threads of
+/// `variant.1` rows each.
+pub fn gemm_groups(tokens: u32, rows: u32, variant: (u32, u32)) -> (u32, u32, u32) {
+    (tokens.div_ceil(variant.0).max(1), rows.div_ceil(64 * variant.1).max(1), 1)
+}
+
+/// The numbers of dispatches a matrix with long rows may be multiplied in by gemm.comp.
+pub const GEMM_PIECE_CHOICES: [u32; 5] = [1, 2, 4, 8, 16];
+/// The fewest values of a row one of those dispatches should take.
+const GEMM_PIECE_VALUES: u32 = 1024;
+
+/// The part of every row (first block, blocks) that dispatch `piece` of `pieces` takes.
+pub fn gemm_piece(blocks: u32, pieces: u32, piece: u32) -> (u32, u32) {
+    let at = |i: u32| (i as u64 * blocks as u64 / pieces as u64) as u32;
+    (at(piece), at(piece + 1) - at(piece))
+}
+
 /// A matrix on the device.
 #[derive(Clone, Copy)]
 struct MatRef {
@@ -109,6 +256,10 @@ struct MatRef {
     cols: u32,
     /// Invocations that share one row in gemv.comp.
     threads: u32,
+    /// The variant of gemm.comp for this matrix: (tokens, rows) per invocation.
+    variant: (u32, u32),
+    /// Dispatches gemm.comp multiplies this matrix in, each taking a part of every row.
+    pieces: u32,
     ty: TensorType,
 }
 
@@ -116,6 +267,44 @@ impl MatRef {
     fn same_shape(&self, other: &MatRef) -> bool {
         (self.ty, self.rows, self.blocks) == (other.ty, other.rows, other.blocks)
     }
+}
+
+/// One matrix shape of the model and the batch kernel variant chosen for it.
+pub struct TunedBatchShape {
+    pub format: TensorType,
+    pub rows: u32,
+    pub cols: u32,
+    /// The chosen variant: (tokens, rows) per invocation.
+    pub variant: (u32, u32),
+    /// Dispatches the rows are split over, each taking a part of every row.
+    pub pieces: u32,
+    /// Every variant tried, in one dispatch, and its milliseconds per product of a full batch.
+    pub tried: Vec<((u32, u32), f64)>,
+    /// Every number of dispatches tried with the variant the search settled on.
+    pub tried_pieces: Vec<(u32, f64)>,
+}
+
+/// What `GpuEngine::tune_gemm` chose.
+pub struct BatchTuning {
+    pub shapes: Vec<TunedBatchShape>,
+    /// Set when the thorough search and the quick choice disagreed and were both run on whole
+    /// layers; `shapes` holds the faster of the two.
+    pub trial: Option<LayerTrial>,
+}
+
+/// The first layers of the model run for a full batch, as a prompt runs them, with the
+/// kernels the thorough search found and with the quick choice.
+pub struct LayerTrial {
+    pub layers: usize,
+    pub searched_ms: f64,
+    pub quick_ms: f64,
+}
+
+/// Of two variants of gemm.comp and their times, the one that takes fewer values per
+/// invocation, unless the other is clearly faster.
+fn prefer(a: ((u32, u32), f64), b: ((u32, u32), f64)) -> ((u32, u32), f64) {
+    let (small, large) = if a.0.0 * a.0.1 <= b.0.0 * b.0.1 { (a, b) } else { (b, a) };
+    if large.1 < small.1 * GEMM_CLEARLY_FASTER { large } else { small }
 }
 
 /// One matrix shape of the model and the thread count measured to be fastest for it.
@@ -157,6 +346,15 @@ struct StateMap {
     up: u32,
     scores: u32,
     logits: u32,
+    /// The same working vectors for a batch: token t's start t vector lengths after the first's.
+    bx: u32,
+    bh: u32,
+    bq: u32,
+    bmixed: u32,
+    bgate: u32,
+    bup: u32,
+    /// Attention scores of `attn_tokens` tokens: one row per token and head.
+    bscores: u32,
     len: u32,
 }
 
@@ -222,17 +420,27 @@ struct Op {
 struct Group {
     stage: Stage,
     ops: Vec<Op>,
+    /// A normalisation of a batch, which starts each half of a layer: a long batch may be
+    /// submitted in pieces that end just before these.
+    cut: bool,
 }
 
-/// Where the time of one token goes, measured by `GpuEngine::profile`.
+/// Where the time of one token, or of one batch of prompt tokens, goes: measured by
+/// `GpuEngine::profile` and `GpuEngine::profile_batch`.
 pub struct ProfileReport {
-    /// The position the token was measured at (attention cost grows with it).
+    /// The position the token, or the first token of the batch, was measured at (attention
+    /// cost grows with it).
     pub position: usize,
+    /// Tokens measured together: 1, or the size of the batch.
+    pub tokens: usize,
     /// Median time of an empty submission, microseconds; already subtracted below.
     pub empty_us: f64,
-    /// Median time of a whole token, milliseconds.
-    pub token_ms: f64,
-    /// Median time of each stage alone (all its layers in one submission), milliseconds.
+    /// Median time of the whole token or batch, milliseconds.
+    pub total_ms: f64,
+    /// Submissions the whole token or batch went to the card in: one, unless that would keep
+    /// a slow card busy for too long (see `SUBMISSION_MS`).
+    pub submissions: usize,
+    /// Median time of each stage alone (all its layers together), milliseconds.
     pub stages: Vec<(&'static str, f64)>,
 }
 
@@ -291,6 +499,8 @@ impl WeightPlan<'_> {
             parts: blocks as u32 * layout.parts,
             cols: cols as u32,
             threads: gemv_threads(blocks as u32 * layout.parts),
+            variant: GEMM_GUESS,
+            pieces: 1,
             ty: info.ty,
         })
     }
@@ -312,6 +522,20 @@ pub struct GpuEngine {
     p_mix: usize,
     p_silu: usize,
     p_gemv: Vec<(TensorType, usize)>,
+    /// Format, variant, pipeline.
+    p_gemm: Vec<(TensorType, (u32, u32), usize)>,
+    /// Variant, pipeline: gemm.comp with the key/value cache as its matrix (attention scores).
+    p_heads: Vec<((u32, u32), usize)>,
+    p_softmax: usize,
+    p_mix_batch: usize,
+    /// The most tokens of a prompt that go through the layers together (0: one by one).
+    batch: usize,
+    /// The batch kernel variant forced on every matrix, when the caller chose one.
+    gemm_forced: Option<(u32, u32)>,
+    /// Tokens of a batch whose attention scores fit in the state at once.
+    attn_tokens: usize,
+    /// Milliseconds per token the last batch took, to decide how the next one is submitted.
+    batch_ms_per_token: Option<f64>,
     /// Weight segments first, then params, state, cache and the readback buffer.
     buffers: Vec<Buffer>,
     n_segments: usize,
@@ -337,19 +561,27 @@ fn float_bytes(data: &[f32]) -> &[u8] {
 }
 
 impl GpuEngine {
-    /// `segment_bytes` is the target size of one weights segment (SEGMENT_BYTES unless testing).
-    pub fn new(
-        gpu: Gpu,
-        info: &DeviceInfo,
-        gguf: &Gguf,
-        cfg: &Config,
-        n_ctx: usize,
-        segment_bytes: u64,
-    ) -> Res<Self> {
-        if info.max_push_constant_bytes < 36 {
+    pub fn new(gpu: Gpu, info: &DeviceInfo, gguf: &Gguf, cfg: &Config, n_ctx: usize, opts: EngineOptions) -> Res<Self> {
+        if info.max_push_constant_bytes < 64 {
             return Err(format!("{} allows too few push constant bytes", info.name));
         }
+        if let Some((tokens, rows)) = opts.gemm_variant.filter(|v| !GEMM_VARIANTS.contains(v)) {
+            return Err(format!("there is no batch kernel for {tokens} tokens and {rows} rows per thread"));
+        }
         let (e, ff, kv) = (cfg.n_embd, cfg.n_ff, cfg.kv_dim());
+        // The batch shaders read four values at a time, so every vector length must be a
+        // multiple of 4. The state holds whole groups of gemm.comp's tokens.
+        let per = GEMM_MAX_TOKENS;
+        let mut batch = if opts.batch < 2 { 0 } else { opts.batch.min(n_ctx).div_ceil(per) * per };
+        if batch > 0 && (cfg.head_dim % 4 != 0 || e % 4 != 0 || ff % 4 != 0) {
+            eprintln!("batch: this model's vector sizes are not multiples of 4, the prompt goes one token at a time");
+            batch = 0;
+        }
+        let score_row = n_ctx.div_ceil(4) * 4;
+        // whole groups of the batch kernel's tokens where that many fit, so that a group of
+        // queries never starts in the middle of the batch's last group
+        let fit = (SCORE_FLOATS / (cfg.n_head * score_row) as u64).max(1) as usize;
+        let attn_tokens = batch.min(if fit >= per { fit / per * per } else { fit });
 
         // 1. the plan: where everything goes and how much memory it takes
         let mut plan = WeightPlan {
@@ -357,7 +589,7 @@ impl GpuEngine {
             items: Vec::new(),
             segments: Vec::new(),
             max_words: info.max_buffer_bytes / 4,
-            target_words: (segment_bytes / 4).max(1),
+            target_words: (opts.segment_bytes / 4).max(1),
             file_bytes: 0,
             values: 0,
         };
@@ -416,11 +648,11 @@ impl GpuEngine {
             }
         }
 
-        let mut next = 0u32;
+        let mut next = 0u64;
         let mut region = |len: usize| -> u32 {
             let offset = next;
-            next += (len as u32).div_ceil(4) * 4;
-            offset
+            next += (len as u64).div_ceil(4) * 4;
+            offset.min(u32::MAX as u64) as u32 // a state this large is refused just below
         };
         let map = StateMap {
             x: region(e),
@@ -431,9 +663,19 @@ impl GpuEngine {
             up: region(ff),
             scores: region(cfg.n_head * n_ctx),
             logits: region(cfg.n_vocab),
+            bx: region(batch * e),
+            bh: region(batch * e),
+            bq: region(batch * e),
+            bmixed: region(batch * e),
+            bgate: region(batch * ff),
+            bup: region(batch * ff),
+            bscores: region(attn_tokens * cfg.n_head * score_row),
             len: 0,
         };
-        let map = StateMap { len: next, ..map };
+        if next > u32::MAX as u64 || next * 4 > info.max_buffer_bytes {
+            return Err("the working state is too large for one buffer on this device: use a smaller context or batch".into());
+        }
+        let map = StateMap { len: next as u32, ..map };
 
         let weight_bytes: u64 = plan.segments.iter().map(|w| w * 4).sum();
         let param_bytes = params.len() as u64 * 4;
@@ -453,10 +695,11 @@ impl GpuEngine {
             plan.file_bytes as f64 * 8.0 / plan.values as f64
         );
         eprintln!(
-            "memory: + cache {:.0} MB ({} tokens) + state {:.1} MB + params {:.1} MB = {:.0} MB on the device",
+            "memory: + cache {:.0} MB ({} tokens) + state {:.1} MB (batches of {}) + params {:.1} MB = {:.0} MB on the device",
             mb(cache_bytes),
             n_ctx,
             mb(state_bytes),
+            batch.max(1),
             mb(param_bytes),
             mb(total)
         );
@@ -493,6 +736,14 @@ impl GpuEngine {
             p_mix: 0,
             p_silu: 0,
             p_gemv: Vec::new(),
+            p_gemm: Vec::new(),
+            p_heads: Vec::new(),
+            p_softmax: 0,
+            p_mix_batch: 0,
+            batch,
+            gemm_forced: opts.gemm_variant,
+            attn_tokens,
+            batch_ms_per_token: None,
             buffers: Vec::new(),
             n_segments,
             readback: std::ptr::null(),
@@ -531,8 +782,8 @@ impl GpuEngine {
         formats.dedup();
 
         engine.p_embed = engine.add_pipeline(embed_shader(engine.embd.ty).ok_or("no shader for the embedding format")?, 3)?;
-        engine.p_rmsnorm = engine.add_pipeline(shader!("rmsnorm"), 5)?;
-        engine.p_rope = engine.add_pipeline(shader!("rope"), 5)?;
+        engine.p_rmsnorm = engine.add_pipeline(shader!("rmsnorm"), 6)?;
+        engine.p_rope = engine.add_pipeline(shader!("rope"), 6)?;
         engine.p_scores = engine.add_pipeline(shader!("attn_scores"), 9)?;
         engine.p_mix = engine.add_pipeline(shader!("attn_mix"), 8)?;
         engine.p_silu = engine.add_pipeline(shader!("silu_mul"), 3)?;
@@ -541,16 +792,58 @@ impl GpuEngine {
             let index = engine.add_pipeline(spirv, 8)?;
             engine.p_gemv.push((ty, index));
         }
+        if engine.batch > 0 {
+            for variant in HEADS_VARIANTS {
+                let spirv = heads_shader(variant).ok_or("no attention shader for a batch")?;
+                let index = engine.add_pipeline_over(spirv, 16, true)?;
+                engine.p_heads.push((variant, index));
+            }
+            engine.p_softmax = engine.add_pipeline(shader!("attn_softmax"), 5)?;
+            engine.p_mix_batch = engine.add_pipeline(shader!("attn_mix_batch"), 10)?;
+            // the output matrix is only ever multiplied by one token
+            let mut formats: Vec<TensorType> = Vec::new();
+            for layer in &engine.layers {
+                formats.extend([layer.wq, layer.wk, layer.wv, layer.wo, layer.w_gate, layer.w_up, layer.w_down].map(|m| m.ty));
+            }
+            formats.sort();
+            formats.dedup();
+            for ty in formats {
+                // a forced variant still needs its smaller relatives for short batches
+                let wanted = |v: &(u32, u32)| opts.gemm_variant.is_none_or(|only| v.0 <= only.0 && v.1 <= only.1);
+                for variant in GEMM_VARIANTS.into_iter().filter(wanted) {
+                    let spirv = gemm_shader(ty, variant)
+                        .ok_or_else(|| format!("no batch shader for the weight format {}", ty.name()))?;
+                    let index = engine.add_pipeline(spirv, 12)?;
+                    engine.p_gemm.push((ty, variant, index));
+                }
+            }
+            if let Some(variant) = opts.gemm_variant {
+                engine.for_each_layer_matrix(|mat| mat.variant = variant);
+            }
+        }
         Ok(engine)
+    }
+
+    /// The most prompt tokens that go through the layers together (0: one at a time).
+    pub fn batch(&self) -> usize {
+        self.batch
     }
 
     /// Creates a pipeline with one descriptor set per weights segment and returns its index.
     fn add_pipeline(&mut self, spirv: &[u8], push_values: u32) -> Res<usize> {
-        let pipeline = self.dev.pipeline(spirv, &[], 4, None, push_values * 4, self.n_segments as u32)?;
+        self.add_pipeline_over(spirv, push_values, false)
+    }
+
+    /// The same, or with `keys_as_weights` a pipeline with a single descriptor set whose weights
+    /// binding is the key/value cache: attention scores are a product with the stored keys.
+    fn add_pipeline_over(&mut self, spirv: &[u8], push_values: u32, keys_as_weights: bool) -> Res<usize> {
         let n = self.n_segments;
-        for segment in 0..n {
+        let sets = if keys_as_weights { 1 } else { n };
+        let pipeline = self.dev.pipeline(spirv, &[], 4, None, push_values * 4, sets as u32)?;
+        for set in 0..sets {
             let b = &self.buffers;
-            self.dev.bind(&pipeline, segment, &[&b[segment], &b[n], &b[n + 1], &b[n + 2]]);
+            let weights = if keys_as_weights { &b[n + 2] } else { &b[set] };
+            self.dev.bind(&pipeline, set, &[weights, &b[n], &b[n + 1], &b[n + 2]]);
         }
         self.pipelines.push(pipeline);
         Ok(self.pipelines.len() - 1)
@@ -559,6 +852,11 @@ impl GpuEngine {
     /// Calls `f` on every matrix that goes through gemv.comp.
     fn for_each_gemv(&mut self, mut f: impl FnMut(&mut MatRef)) {
         f(&mut self.output);
+        self.for_each_layer_matrix(f);
+    }
+
+    /// Calls `f` on every matrix of the layers: the ones a batch goes through gemm.comp with.
+    fn for_each_layer_matrix(&mut self, mut f: impl FnMut(&mut MatRef)) {
         for layer in &mut self.layers {
             for mat in [
                 &mut layer.wq,
@@ -673,6 +971,214 @@ impl GpuEngine {
         Ok(tuned)
     }
 
+    /// Chooses, for every distinct matrix shape of the layers, which variant of gemm.comp
+    /// multiplies a full batch on this card and in how many dispatches, and uses that from now
+    /// on. Where the balance lies depends on the shape, the batch and the card.
+    ///
+    /// The quick form only times the first guess against a modest variant, so that a card the
+    /// guess is too large for does not run it. The thorough form searches, though not every
+    /// combination: first the number of tokens with one row per invocation, then two rows with
+    /// that many tokens and with twice as many, then four rows if two were better, and last
+    /// the number of dispatches, doubling while it helps.
+    ///
+    /// A product timed alone is not the whole truth: on a GeForce RTX 5080 the variants of 16
+    /// and of 32 tokens came out level that way for the largest matrices, and a batch with the
+    /// larger one took 7% longer in one submission and 40% longer in 56. So the search keeps
+    /// the smaller variant unless the larger is clearly faster, and when it ends somewhere else
+    /// than the quick form would, both choices run the first layers as a prompt runs them and
+    /// the faster one stays.
+    ///
+    /// Runs on the real weights before a prompt is fed; the scratch vectors and the cache
+    /// entries it writes are overwritten by the first batch. On a slow card one run of a product
+    /// is long enough to stand as its time; on a fast card it is run again over two matrices of
+    /// the shape from different layers, repeated to about 2 ms of work, and the faster of two
+    /// such runs is kept.
+    pub fn tune_gemm(&mut self, thorough: bool) -> Res<BatchTuning> {
+        if self.batch == 0 || self.gemm_forced.is_some() {
+            return Ok(BatchTuning { shapes: Vec::new(), trial: None });
+        }
+        const SAMPLE: usize = 2;
+        let mut shapes: Vec<Vec<MatRef>> = Vec::new();
+        self.for_each_layer_matrix(|mat| match shapes.iter_mut().find(|group| group[0].same_shape(mat)) {
+            Some(group) if group.len() < SAMPLE => group.push(*mat),
+            Some(_) => {}
+            None => shapes.push(vec![*mat]),
+        });
+        let (e, ff, n) = (self.cfg.n_embd as u32, self.cfg.n_ff as u32, self.batch as u32);
+        let mut empty = Vec::with_capacity(50);
+        for _ in 0..50 {
+            empty.push(self.dev.record(|_| {})?.as_secs_f64() * 1e3);
+        }
+        empty.sort_by(|a, b| a.total_cmp(b));
+        let empty_ms = empty[25];
+
+        // one choice for a shape: the variant, the dispatches and the milliseconds of a product
+        type Choice = ((u32, u32), u32, f64);
+        let mut tuned = Vec::with_capacity(shapes.len());
+        let mut choices: Vec<(Choice, Choice)> = Vec::with_capacity(shapes.len()); // (searched, quick)
+        for group in shapes {
+            let shape = group[0];
+            // scratch: inputs from the batch's normalised or gate vectors, results over its queries or up vectors
+            let (x, x_stride) = if shape.cols == ff { (self.map.bgate, ff) } else { (self.map.bh, e) };
+            let (dst, dst_stride) = if shape.rows == ff { (self.map.bup, ff) } else { (self.map.bq, shape.rows) };
+            if (shape.cols != ff && shape.cols != e) || (shape.rows != ff && shape.rows > e) {
+                continue; // no scratch space of this shape: the first guess stays
+            }
+            // milliseconds per product of a full batch: `rounds` passes over `mats`
+            let time = |variant: (u32, u32), pieces: u32, mats: &[MatRef], rounds: u32| -> Res<f64> {
+                let pipeline = self.gemm_pipeline(shape.ty, variant);
+                let groups = gemm_groups(n, shape.rows, variant);
+                let elapsed = self.dev.record(|r| {
+                    for _ in 0..rounds {
+                        for mat in mats {
+                            for piece in 0..pieces {
+                                let (first, count) = gemm_piece(mat.blocks, pieces, piece);
+                                let flags = if piece > 0 { ADD_TO_DST } else { 0 };
+                                let push = words(&[
+                                    mat.word, x, x_stride, dst, dst_stride, 0, mat.rows, mat.blocks, flags, n, first, count,
+                                ]);
+                                r.dispatch(&self.pipelines[pipeline], mat.segment as usize, &push, groups);
+                                r.barrier();
+                            }
+                        }
+                    }
+                })?;
+                Ok((elapsed.as_secs_f64() * 1e3 - empty_ms).max(0.0) / (rounds as f64 * mats.len() as f64))
+            };
+            let measure = |variant: (u32, u32), pieces: u32| -> Res<f64> {
+                let first = time(variant, pieces, &group[..1], 1)?;
+                if first >= 30.0 {
+                    return Ok(first);
+                }
+                // the first run of a pipeline includes work the driver does once
+                let pass_ms = time(variant, pieces, &group[..1], 1)? * group.len() as f64;
+                let rounds = ((2.0 / pass_ms.max(1e-3)).ceil() as u32).clamp(1, 16);
+                Ok(time(variant, pieces, &group, rounds)?.min(time(variant, pieces, &group, rounds)?))
+            };
+            let mut tried: Vec<((u32, u32), f64)> = Vec::with_capacity(8);
+            // the time of a variant in one dispatch, measured once
+            let mut timed = |variant: (u32, u32)| -> Res<f64> {
+                if let Some(known) = tried.iter().find(|t| t.0 == variant) {
+                    return Ok(known.1);
+                }
+                let ms = measure(variant, 1)?;
+                tried.push((variant, ms));
+                Ok(ms)
+            };
+            let (mut best, mut pieces, mut tried_pieces) = ((GEMM_GUESS, 0.0), 1, Vec::new());
+            if thorough {
+                // tokens with one row; 4 tokens only when 8 were not slower than 16
+                let (ms16, ms8, ms32) = (timed((16, 1))?, timed((8, 1))?, timed((32, 1))?);
+                best = prefer(prefer(((8, 1), ms8), ((16, 1), ms16)), ((32, 1), ms32));
+                if ms8 <= ms16 {
+                    best = prefer(best, ((4, 1), timed((4, 1))?));
+                }
+                // more rows, with that many tokens and with twice as many
+                for rows in [2, 4] {
+                    let tokens = best.0.0;
+                    let mut improved = false;
+                    for variant in [(tokens, rows), (tokens * 2, rows)].into_iter().filter(|v| GEMM_VARIANTS.contains(v)) {
+                        let chosen = prefer(best, (variant, timed(variant)?));
+                        improved |= chosen.0 != best.0;
+                        best = chosen;
+                    }
+                    if !improved {
+                        break;
+                    }
+                }
+                // the same product in more dispatches, each over a part of every row
+                tried_pieces.push((1, best.1));
+                let mut fastest = best.1;
+                for candidate in GEMM_PIECE_CHOICES.into_iter().skip(1) {
+                    if shape.cols / candidate < GEMM_PIECE_VALUES || candidate > shape.blocks {
+                        break;
+                    }
+                    let ms = measure(best.0, candidate)?;
+                    tried_pieces.push((candidate, ms));
+                    if ms < best.1 * GEMM_CLEARLY_FASTER {
+                        (pieces, best.1) = (candidate, ms);
+                    }
+                    if ms > fastest * 1.03 {
+                        break;
+                    }
+                    fastest = fastest.min(ms);
+                }
+            }
+            let (guess_ms, modest_ms) = (timed(GEMM_GUESS)?, timed(GEMM_MODEST)?);
+            let quick = if modest_ms < guess_ms { (GEMM_MODEST, 1, modest_ms) } else { (GEMM_GUESS, 1, guess_ms) };
+            let searched = if thorough { (best.0, pieces, best.1) } else { quick };
+            choices.push((searched, quick));
+            tuned.push(TunedBatchShape {
+                format: shape.ty,
+                rows: shape.rows,
+                cols: shape.cols,
+                variant: searched.0,
+                pieces: searched.1,
+                tried,
+                tried_pieces,
+            });
+        }
+
+        // gives every matrix of the layers its shape's choice; returns the milliseconds of all
+        // their products for a full batch, when every one of them has a choice
+        let apply = |engine: &mut Self, quick: bool| -> Option<f64> {
+            let (mut total, mut all) = (0.0, true);
+            engine.for_each_layer_matrix(|mat| {
+                match tuned.iter().position(|t| (t.format, t.rows, t.cols) == (mat.ty, mat.rows, mat.cols)) {
+                    Some(i) => {
+                        let (variant, pieces, ms) = if quick { choices[i].1 } else { choices[i].0 };
+                        (mat.variant, mat.pieces) = (variant, pieces);
+                        total += ms;
+                    }
+                    None => all = false,
+                }
+            });
+            all.then_some(total)
+        };
+        let quick_products = apply(self, true);
+        let products = apply(self, false);
+
+        let mut trial = None;
+        let disagree = choices.iter().any(|(searched, quick)| (searched.0, searched.1) != (quick.0, quick.1));
+        let n_layers = self.layers.len();
+        if let (true, Some(products), true, true) = (disagree, products, n_layers > 1, self.pos + self.batch <= self.n_ctx) {
+            let layer_ms = products * BATCH_OVER_PRODUCTS / n_layers as f64;
+            let layers = ((TRIAL_MS / layer_ms.max(1e-3)) as usize).clamp(1, TRIAL_LAYERS.min(n_layers - 1));
+            let parts = (layer_ms * layers as f64 / SUBMISSION_MS).ceil().max(1.0) as usize;
+            let run = |engine: &Self| -> Res<f64> {
+                let work = engine.build_batch(&vec![0; engine.batch], false);
+                // the first group is the embeddings; a layer is two stretches, each starting at a cut
+                let end = work.iter().enumerate().skip(1).filter(|(_, g)| g.cut).map(|(i, _)| i).nth(2 * layers);
+                Ok(engine.submit(&work[..end.unwrap_or(work.len())], false, parts)?.as_secs_f64() * 1e3)
+            };
+            let (mut searched_ms, mut quick_ms) = (f64::INFINITY, f64::INFINITY);
+            for _ in 0..2 {
+                apply(self, false);
+                searched_ms = searched_ms.min(run(self)?);
+                apply(self, true);
+                quick_ms = quick_ms.min(run(self)?);
+            }
+            if searched_ms <= quick_ms {
+                apply(self, false);
+            } else {
+                for (shape, (_, quick)) in tuned.iter_mut().zip(&choices) {
+                    (shape.variant, shape.pieces) = (quick.0, quick.1);
+                }
+            }
+            trial = Some(LayerTrial { layers, searched_ms, quick_ms });
+        }
+        // a first idea of how long a batch takes, for `feed` to size its submissions by
+        let kept_quick = trial.as_ref().is_some_and(|t| t.quick_ms < t.searched_ms);
+        if let (None, Some(products)) = (self.batch_ms_per_token, if kept_quick { quick_products } else { products }) {
+            self.batch_ms_per_token = Some(products * BATCH_OVER_PRODUCTS / self.batch as f64);
+        }
+        Ok(BatchTuning { shapes: tuned, trial })
+    }
+
+    fn gemm_pipeline(&self, ty: TensorType, variant: (u32, u32)) -> usize {
+        self.p_gemm.iter().find(|(t, v, _)| (*t, *v) == (ty, variant)).expect("a pipeline exists for every format and variant").2
+    }
+
     fn keys(&self, layer: usize) -> u32 {
         (layer * 2 * self.n_ctx * self.cfg.kv_dim()) as u32
     }
@@ -684,7 +1190,8 @@ impl GpuEngine {
     /// Measures where the time of one token goes, at the current position. Each measurement is
     /// one submission timed from submit to completion, repeated `repeats` times; the median is
     /// kept and the median cost of an empty submission is subtracted. Every stage is measured
-    /// with all of its layers in one submission, so the fixed cost of a submission is paid once.
+    /// with all of its layers in one submission, so the fixed cost of a submission is paid once
+    /// (a batch on a slow card takes several, each no longer than `feed` would make it).
     ///
     /// The working state is overwritten while measuring: call it when generation is over.
     /// (Two other ways were tried and rejected: GPU timestamps inside the token's command buffer
@@ -694,45 +1201,118 @@ impl GpuEngine {
         if self.pos >= self.n_ctx {
             return Err("the context is full: no position left to measure at".into());
         }
-        let repeats = repeats.max(3);
         let work = self.build_token(0, true);
+        self.profile_work(&work, 1, repeats)
+    }
+
+    /// The same measurement for a batch of `tokens` prompt tokens at the current position.
+    /// None when the engine feeds prompts one token at a time or the context has no room left
+    /// for a batch of two.
+    pub fn profile_batch(&mut self, tokens: usize, repeats: usize) -> Res<Option<ProfileReport>> {
+        let tokens = tokens.min(self.batch).min(self.n_ctx.saturating_sub(self.pos));
+        if tokens < 2 {
+            return Ok(None);
+        }
+        let work = self.build_batch(&vec![0; tokens], true);
+        self.profile_work(&work, tokens, repeats).map(Some)
+    }
+
+    fn profile_work(&self, work: &[Group], tokens: usize, repeats: usize) -> Res<ProfileReport> {
+        let repeats = repeats.max(3);
         let n = self.n_segments;
         let (logit_offset, logit_bytes) = (self.map.logits as u64 * 4, self.cfg.n_vocab as u64 * 4);
-        let run_groups = |only: Option<Stage>| -> Res<f64> {
-            let mut times = Vec::with_capacity(repeats);
-            for _ in 0..repeats {
-                let time = self.dev.record(|r| {
-                    for group in work.iter().filter(|g| only.is_none_or(|stage| g.stage == stage)) {
-                        for op in &group.ops {
-                            r.dispatch(&self.pipelines[op.pipeline], op.set, &op.push, op.groups);
-                        }
-                        r.barrier();
-                    }
-                    if only.is_none() || only == Some(Stage::Readback) {
-                        r.copy(&self.buffers[n + 1], logit_offset, &self.buffers[n + 3], 0, logit_bytes);
-                    }
-                })?;
-                times.push(time.as_secs_f64() * 1e3);
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            Ok(times[times.len() / 2])
-        };
         let mut empty = Vec::with_capacity(100);
         for _ in 0..100 {
             empty.push(self.dev.record(|_| {})?.as_secs_f64() * 1e3);
         }
         empty.sort_by(|a, b| a.total_cmp(b));
         let empty_ms = empty[50];
+        // a batch that would keep the card busy for long goes in several submissions, as in `feed`
+        let parts = match (tokens, self.batch_ms_per_token) {
+            (1, _) => 1,
+            (_, Some(ms)) => (ms * tokens as f64 / SUBMISSION_MS).ceil().max(1.0) as usize,
+            (_, None) => usize::MAX,
+        };
+        // median milliseconds of the groups of one stage, or of all of them, and the submissions it took
+        let run_groups = |only: Option<Stage>| -> Res<(f64, usize)> {
+            let groups: Vec<&Group> = work.iter().filter(|g| only.is_none_or(|stage| g.stage == stage)).collect();
+            let per_part = groups.len().div_ceil(parts.clamp(1, groups.len().max(1))).max(1);
+            let submissions = groups.len().div_ceil(per_part).max(1);
+            let mut times = Vec::with_capacity(repeats);
+            for _ in 0..repeats {
+                let mut ms = 0.0;
+                for part in 0..submissions {
+                    let from = (part * per_part).min(groups.len());
+                    let to = (from + per_part).min(groups.len());
+                    let time = self.dev.record(|r| {
+                        for group in &groups[from..to] {
+                            for op in &group.ops {
+                                r.dispatch(&self.pipelines[op.pipeline], op.set, &op.push, op.groups);
+                            }
+                            r.barrier();
+                        }
+                        if part + 1 == submissions && (only.is_none() || only == Some(Stage::Readback)) {
+                            r.copy(&self.buffers[n + 1], logit_offset, &self.buffers[n + 3], 0, logit_bytes);
+                        }
+                    })?;
+                    ms += time.as_secs_f64() * 1e3 - empty_ms;
+                }
+                times.push(ms.max(0.0));
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            Ok((times[times.len() / 2], submissions))
+        };
         run_groups(None)?; // warm-up: the card raises its clocks
-        let token_ms = (run_groups(None)? - empty_ms).max(0.0);
+        let (total_ms, submissions) = run_groups(None)?;
         let mut stages = Vec::new();
         for stage in Stage::ALL {
             if stage != Stage::Readback && !work.iter().any(|g| g.stage == stage) {
                 continue;
             }
-            stages.push((stage.label(), (run_groups(Some(stage))? - empty_ms).max(0.0)));
+            stages.push((stage.label(), run_groups(Some(stage))?.0));
         }
-        Ok(ProfileReport { position: self.pos, empty_us: empty_ms * 1e3, token_ms, stages })
+        Ok(ProfileReport { position: self.pos, tokens, empty_us: empty_ms * 1e3, total_ms, submissions, stages })
+    }
+
+    /// Runs the dispatches in order, with a barrier after every group, and copies the scores of
+    /// the next token to the processor's side when asked. The work goes to the card in `parts`
+    /// submissions of about the same number of stretches between the groups marked `cut`, or
+    /// in as many as there are such stretches when that is fewer. Returns the time it took.
+    fn submit(&self, work: &[Group], copy_logits: bool, parts: usize) -> Res<std::time::Duration> {
+        let n = self.n_segments;
+        let (logit_offset, logit_bytes) = (self.map.logits as u64 * 4, self.cfg.n_vocab as u64 * 4);
+        let cuts: Vec<usize> = work.iter().enumerate().skip(1).filter(|(_, g)| g.cut).map(|(i, _)| i).collect();
+        let stretches = cuts.len() + 1;
+        let parts = parts.clamp(1, stretches);
+        // part p ends where stretch number p * stretches / parts ends
+        let ends = (1..parts).map(|p| cuts[p * stretches / parts - 1]).chain([work.len()]);
+        let mut total = std::time::Duration::ZERO;
+        let mut start = 0;
+        for end in ends {
+            let last = end == work.len();
+            total += self.dev.record(|r| {
+                for group in &work[start..end] {
+                    for op in &group.ops {
+                        r.dispatch(&self.pipelines[op.pipeline], op.set, &op.push, op.groups);
+                    }
+                    r.barrier();
+                }
+                if copy_logits && last {
+                    r.copy(&self.buffers[n + 1], logit_offset, &self.buffers[n + 3], 0, logit_bytes);
+                }
+            })?;
+            start = end;
+        }
+        Ok(total)
+    }
+
+    fn read_logits(&self) -> Vec<f32> {
+        let mut logits = vec![0f32; self.cfg.n_vocab];
+        // the readback buffer is host memory mapped for the engine's lifetime; the GPU finished writing it
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.readback, logits.as_mut_ptr() as *mut u8, logits.len() * 4);
+        }
+        logits
     }
 
     /// Feeds one token at the next position. Returns the scores for the following token when asked.
@@ -744,105 +1324,307 @@ impl GpuEngine {
             return Err(format!("token {token} is outside the vocabulary"));
         }
         let work = self.build_token(token, want_logits);
-        let n = self.n_segments;
-        let (logit_offset, logit_bytes) = (self.map.logits as u64 * 4, self.cfg.n_vocab as u64 * 4);
-        self.dev.record(|r| {
-            for group in &work {
-                for op in &group.ops {
-                    r.dispatch(&self.pipelines[op.pipeline], op.set, &op.push, op.groups);
-                }
-                r.barrier();
-            }
-            if want_logits {
-                r.copy(&self.buffers[n + 1], logit_offset, &self.buffers[n + 3], 0, logit_bytes);
-            }
-        })?;
+        self.submit(&work, want_logits, 1)?;
         self.pos += 1;
-        if !want_logits {
-            return Ok(None);
+        Ok(want_logits.then(|| self.read_logits()))
+    }
+
+    /// Feeds several tokens at the next positions, a batch at a time. Returns the scores for
+    /// the token that follows the last one when asked.
+    pub fn feed(&mut self, tokens: &[u32], want_logits: bool) -> Res<Option<Vec<f32>>> {
+        if self.pos + tokens.len() > self.n_ctx {
+            return Err(format!("{} more tokens do not fit in the context of {}", tokens.len(), self.n_ctx));
         }
-        let mut logits = vec![0f32; self.cfg.n_vocab];
-        // the readback buffer is host memory mapped for the engine's lifetime; the GPU finished writing it
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.readback, logits.as_mut_ptr() as *mut u8, logits.len() * 4);
+        if let Some(token) = tokens.iter().find(|t| **t as usize >= self.cfg.n_vocab) {
+            return Err(format!("token {token} is outside the vocabulary"));
         }
-        Ok(Some(logits))
+        let mut logits = None;
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(rest.len().min(self.batch.max(1)));
+            let want = want_logits && later.is_empty();
+            if now.len() == 1 {
+                logits = self.step(now[0], want)?;
+            } else {
+                let work = self.build_batch(now, want);
+                // a card of unknown speed gets the batch in the smallest parts
+                let parts = match self.batch_ms_per_token {
+                    Some(ms) => (ms * now.len() as f64 / SUBMISSION_MS).ceil().max(1.0) as usize,
+                    None => usize::MAX,
+                };
+                let elapsed = self.submit(&work, want, parts)?;
+                self.batch_ms_per_token = Some(elapsed.as_secs_f64() * 1e3 / now.len() as f64);
+                self.pos += now.len();
+                logits = want.then(|| self.read_logits());
+            }
+            rest = later;
+        }
+        Ok(logits)
+    }
+
+    fn norm_op(&self, src: u32, dst: u32, weight: u32, vectors: u32) -> Op {
+        let e = self.cfg.n_embd as u32;
+        let mut push = words(&[src, dst, weight, e]);
+        push.extend_from_slice(&self.cfg.norm_eps.to_ne_bytes());
+        push.extend_from_slice(&e.to_ne_bytes()); // from one token's vector to the next
+        Op { pipeline: self.p_rmsnorm, set: 0, push, groups: (vectors, 1, 1) }
+    }
+
+    fn gemv_op(&self, mat: MatRef, x: u32, dst: u32, bias: Option<u32>, flags: u32) -> Op {
+        let pipeline = self.p_gemv.iter().find(|(ty, _)| *ty == mat.ty).expect("a pipeline exists for every format").1;
+        let flags = flags | if bias.is_some() { HAS_BIAS } else { 0 };
+        let push = words(&[mat.word, x, dst, bias.unwrap_or(0), mat.rows, mat.blocks, flags, mat.threads]);
+        let groups = gemv_groups(mat.rows, mat.threads, MAX_GROUPS_X);
+        Op { pipeline, set: mat.segment as usize, push, groups }
+    }
+
+    /// Everything the card has to do for a batch of tokens at the next positions. Only the
+    /// last token's scores for the following token are computed, and only when asked.
+    ///
+    /// What a layer computes for a token is needed by the layers above it and, as key and
+    /// value, by the tokens after it. Above the last layer there is only the output matrix,
+    /// which is applied to the last token alone, so the last layer stores the keys and values
+    /// of the whole batch and does the rest of its work for that one token.
+    fn build_batch(&self, tokens: &[u32], want_logits: bool) -> Vec<Group> {
+        let cfg = &self.cfg;
+        let m = &self.map;
+        let (e, ff, hd, kv) = (cfg.n_embd as u32, cfg.n_ff as u32, cfg.head_dim as u32, cfg.kv_dim() as u32);
+        let (n_head, n_head_kv) = (cfg.n_head as u32, cfg.n_head_kv as u32);
+        let n = tokens.len() as u32;
+        let pos = self.pos as u32;
+        let group = n_head / n_head_kv;
+        let table = self.rope_table + pos * hd; // head_dim/2 pairs of two floats per position
+        let row = (pos + n).div_ceil(4) * 4; // floats in one row of attention scores
+
+        // The dispatches of one matrix-times-batch product, to run one after another: each takes
+        // a part of every row and all but the first add to what is already there.
+        let gemm = |mat: MatRef, x: u32, x_stride: u32, dst: u32, dst_stride: u32, bias: Option<u32>, flags: u32| {
+            let (tokens, rows) = match self.gemm_forced {
+                Some(variant) => gemm_variant_for(variant, n, n),
+                None => gemm_variant_for(mat.variant, n, self.batch as u32),
+            };
+            let pipeline = self.gemm_pipeline(mat.ty, (tokens, rows));
+            let mut ops = Vec::with_capacity(mat.pieces as usize);
+            for piece in 0..mat.pieces {
+                let (first, count) = gemm_piece(mat.blocks, mat.pieces, piece);
+                let (bias, flags) = if piece == 0 {
+                    (bias.unwrap_or(0), flags | if bias.is_some() { HAS_BIAS } else { 0 })
+                } else {
+                    (0, (flags & DST_IS_CACHE) | ADD_TO_DST)
+                };
+                let push =
+                    words(&[mat.word, x, x_stride, dst, dst_stride, bias, mat.rows, mat.blocks, flags, n, first, count]);
+                ops.push(Op { pipeline, set: mat.segment as usize, push, groups: gemm_groups(n, mat.rows, (tokens, rows)) });
+            }
+            ops
+        };
+        let simple = |pipeline: usize, push: Vec<u8>, groups: (u32, u32, u32)| Op { pipeline, set: 0, push, groups };
+
+        let mut work: Vec<Group> = Vec::with_capacity(3 + 12 * self.layers.len());
+        let mut add = |stage: Stage, ops: Vec<Op>| work.push(Group { stage, ops, cut: stage == Stage::Norm });
+        // Products that do not depend on each other: their first dispatches form one group,
+        // their second dispatches the next, and so on.
+        fn in_rounds(products: Vec<Vec<Op>>) -> Vec<Vec<Op>> {
+            let mut products: Vec<_> = products.into_iter().map(|ops| ops.into_iter()).collect();
+            let mut rounds = Vec::new();
+            loop {
+                let ops: Vec<Op> = products.iter_mut().filter_map(|p| p.next()).collect();
+                if ops.is_empty() {
+                    return rounds;
+                }
+                rounds.push(ops);
+            }
+        }
+
+        // every token's embedding becomes its running vector x
+        let embed = tokens.iter().enumerate().map(|(t, token)| {
+            let row = self.embd.word + token * self.embd.blocks * self.embd.block_words;
+            let push = words(&[row, m.bx + t as u32 * e, e]);
+            Op { pipeline: self.p_embed, set: self.embd.segment as usize, push, groups: groups(e) }
+        });
+        add(Stage::Embed, embed.collect());
+
+        for (il, layer) in self.layers.iter().enumerate() {
+            let keys_here = self.keys(il) + pos * kv;
+            let values_here = self.values(il) + pos * kv;
+
+            if il + 1 == self.layers.len() {
+                // the last layer: keys and values for every token, the rest for the last token only
+                add(Stage::Norm, vec![self.norm_op(m.bx, m.bh, layer.attn_norm, n)]);
+                let products = vec![
+                    gemm(layer.wk, m.bh, e, keys_here, kv, layer.bk, DST_IS_CACHE),
+                    gemm(layer.wv, m.bh, e, values_here, kv, layer.bv, DST_IS_CACHE),
+                ];
+                for ops in in_rounds(products) {
+                    add(Stage::AttnProject, ops);
+                }
+                let rotate = simple(
+                    self.p_rope,
+                    words(&[keys_here, n_head_kv, hd, table, 1, kv]),
+                    ((n_head_kv * hd / 2).div_ceil(64), n, 1),
+                );
+                add(Stage::Rope, vec![rotate]);
+                break;
+            }
+
+            // attention: queries, and the batch's keys and values straight into the cache
+            add(Stage::Norm, vec![self.norm_op(m.bx, m.bh, layer.attn_norm, n)]);
+            let products = vec![
+                gemm(layer.wq, m.bh, e, m.bq, e, layer.bq, 0),
+                gemm(layer.wk, m.bh, e, keys_here, kv, layer.bk, DST_IS_CACHE),
+                gemm(layer.wv, m.bh, e, values_here, kv, layer.bv, DST_IS_CACHE),
+            ];
+            for ops in in_rounds(products) {
+                add(Stage::AttnProject, ops);
+            }
+            add(
+                Stage::Rope,
+                vec![
+                    simple(self.p_rope, words(&[m.bq, n_head, hd, table, 0, e]), ((n_head * hd / 2).div_ceil(64), n, 1)),
+                    simple(
+                        self.p_rope,
+                        words(&[keys_here, n_head_kv, hd, table, 1, kv]),
+                        ((n_head_kv * hd / 2).div_ceil(64), n, 1),
+                    ),
+                ],
+            );
+            // scores, softmax and mix, for as many tokens at a time as the scores region holds
+            let mut first = 0u32;
+            while first < n {
+                let count = (self.attn_tokens as u32).min(n - first);
+                let at = pos + first; // position of the first of these tokens
+                // the scores are a product of the stored keys (one row per position, of which a
+                // head takes head_dim values) with the queries; workgroup z is the query head
+                let variant = gemm_variant_for(HEADS_VARIANTS[HEADS_VARIANTS.len() - 1], count, self.batch as u32);
+                let pipeline = self.p_heads.iter().find(|(v, _)| *v == variant).expect("a pipeline exists for every variant").1;
+                let positions = at + count;
+                let push = words(&[
+                    self.keys(il),
+                    m.bq + first * e,
+                    e,
+                    m.bscores,
+                    n_head * row,
+                    0,
+                    positions,
+                    kv / 4,
+                    0,
+                    count,
+                    0,
+                    hd / 4,
+                    hd,
+                    group,
+                    row,
+                    at,
+                ]);
+                let (gx, gy, _) = gemm_groups(count, positions, variant);
+                add(Stage::Scores, vec![simple(pipeline, push, (gx, gy, n_head))]);
+                let mut push = words(&[m.bscores, row, at, n_head]);
+                push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_ne_bytes());
+                add(Stage::Mix, vec![simple(self.p_softmax, push, (1, n_head, count))]);
+                let push = words(&[m.bscores, row, self.values(il), m.bmixed + first * e, e, at, hd, kv, group, n_head]);
+                add(Stage::Mix, vec![simple(self.p_mix_batch, push, ((e / 4).div_ceil(64), count, 1))]);
+                first += count;
+            }
+            for ops in in_rounds(vec![gemm(layer.wo, m.bmixed, e, m.bx, e, layer.bo, ADD_TO_DST)]) {
+                add(Stage::AttnOut, ops);
+            }
+
+            // feed-forward
+            add(Stage::Norm, vec![self.norm_op(m.bx, m.bh, layer.ffn_norm, n)]);
+            let products =
+                vec![gemm(layer.w_gate, m.bh, e, m.bgate, ff, None, 0), gemm(layer.w_up, m.bh, e, m.bup, ff, None, 0)];
+            for ops in in_rounds(products) {
+                add(Stage::FfnIn, ops);
+            }
+            // the batch's gate vectors lie one after another: one long vector, in pieces that
+            // fit one dimension of a dispatch
+            let mut activation = Vec::new();
+            let (mut done, total) = (0u32, n * ff);
+            while done < total {
+                let len = (total - done).min(MAX_GROUPS_X * 64);
+                activation.push(simple(self.p_silu, words(&[m.bgate + done, m.bup + done, len]), groups(len)));
+                done += len;
+            }
+            add(Stage::Activation, activation);
+            for ops in in_rounds(vec![gemm(layer.w_down, m.bgate, ff, m.bx, e, None, ADD_TO_DST)]) {
+                add(Stage::FfnOut, ops);
+            }
+        }
+
+        if want_logits {
+            let last = m.bx + (n - 1) * e;
+            self.token_layer(&mut work, self.layers.len() - 1, last, pos + n - 1, false);
+            work.push(Group { stage: Stage::Norm, ops: vec![self.norm_op(last, m.h, self.out_norm, 1)], cut: false });
+            let output = self.gemv_op(self.output, m.h, m.logits, None, 0);
+            work.push(Group { stage: Stage::Output, ops: vec![output], cut: false });
+        }
+        work
     }
 
     /// Everything the card has to do for one token, as groups of independent dispatches in order.
     fn build_token(&self, token: u32, want_logits: bool) -> Vec<Group> {
-        let cfg = &self.cfg;
         let m = &self.map;
-        let (e, ff, hd, kv) = (cfg.n_embd as u32, cfg.n_ff as u32, cfg.head_dim as u32, cfg.kv_dim() as u32);
-        let (n_head, n_head_kv, n_ctx) = (cfg.n_head as u32, cfg.n_head_kv as u32, self.n_ctx as u32);
-        let pos = self.pos as u32;
-        let group = n_head / n_head_kv;
-        let table = self.rope_table + pos * hd; // head_dim/2 pairs of two floats per position
-
-        let norm = |src: u32, dst: u32, weight: u32| {
-            let mut push = words(&[src, dst, weight, e]);
-            push.extend_from_slice(&cfg.norm_eps.to_ne_bytes());
-            Op { pipeline: self.p_rmsnorm, set: 0, push, groups: (1, 1, 1) }
-        };
-        let gemv = |mat: MatRef, x: u32, dst: u32, bias: Option<u32>, flags: u32| {
-            let pipeline = self.p_gemv.iter().find(|(ty, _)| *ty == mat.ty).expect("a pipeline exists for every format").1;
-            let flags = flags | if bias.is_some() { HAS_BIAS } else { 0 };
-            let push = words(&[mat.word, x, dst, bias.unwrap_or(0), mat.rows, mat.blocks, flags, mat.threads]);
-            let groups = gemv_groups(mat.rows, mat.threads, MAX_GROUPS_X);
-            Op { pipeline, set: mat.segment as usize, push, groups }
-        };
-        let simple = |pipeline: usize, push: Vec<u8>, groups: (u32, u32, u32)| Op { pipeline, set: 0, push, groups };
-
+        let e = self.cfg.n_embd as u32;
         let mut work: Vec<Group> = Vec::with_capacity(3 + 10 * self.layers.len());
-        let mut add = |stage: Stage, ops: Vec<Op>| work.push(Group { stage, ops });
 
         // the token's embedding becomes the running vector x
         let row = self.embd.word + token * self.embd.blocks * self.embd.block_words;
-        add(
-            Stage::Embed,
-            vec![Op { pipeline: self.p_embed, set: self.embd.segment as usize, push: words(&[row, m.x, e]), groups: groups(e) }],
-        );
-
-        for (il, layer) in self.layers.iter().enumerate() {
-            let key_here = self.keys(il) + pos * kv;
-            let value_here = self.values(il) + pos * kv;
-
-            // attention: query, and this position's key and value straight into the cache
-            add(Stage::Norm, vec![norm(m.x, m.h, layer.attn_norm)]);
-            add(
-                Stage::AttnProject,
-                vec![
-                    gemv(layer.wq, m.h, m.q, layer.bq, 0),
-                    gemv(layer.wk, m.h, key_here, layer.bk, DST_IS_CACHE),
-                    gemv(layer.wv, m.h, value_here, layer.bv, DST_IS_CACHE),
-                ],
-            );
-            add(
-                Stage::Rope,
-                vec![
-                    simple(self.p_rope, words(&[m.q, n_head, hd, table, 0]), groups(n_head * hd / 2)),
-                    simple(self.p_rope, words(&[key_here, n_head_kv, hd, table, 1]), groups(n_head_kv * hd / 2)),
-                ],
-            );
-            let mut push = words(&[m.q, self.keys(il), m.scores, pos + 1, hd, kv, group, n_ctx]);
-            push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_ne_bytes());
-            add(Stage::Scores, vec![simple(self.p_scores, push, ((pos + 1).div_ceil(64), n_head, 1))]);
-            let push = words(&[m.scores, self.values(il), m.mixed, pos + 1, hd, kv, group, n_ctx]);
-            add(Stage::Mix, vec![simple(self.p_mix, push, (hd.div_ceil(64), n_head, 1))]);
-            add(Stage::AttnOut, vec![gemv(layer.wo, m.mixed, m.x, layer.bo, ADD_TO_DST)]);
-
-            // feed-forward
-            add(Stage::Norm, vec![norm(m.x, m.h, layer.ffn_norm)]);
-            add(Stage::FfnIn, vec![gemv(layer.w_gate, m.h, m.gate, None, 0), gemv(layer.w_up, m.h, m.up, None, 0)]);
-            add(Stage::Activation, vec![simple(self.p_silu, words(&[m.gate, m.up, ff]), groups(ff))]);
-            add(Stage::FfnOut, vec![gemv(layer.w_down, m.gate, m.x, None, ADD_TO_DST)]);
+        let embed = Op { pipeline: self.p_embed, set: self.embd.segment as usize, push: words(&[row, m.x, e]), groups: groups(e) };
+        work.push(Group { stage: Stage::Embed, ops: vec![embed], cut: false });
+        for il in 0..self.layers.len() {
+            self.token_layer(&mut work, il, m.x, self.pos as u32, true);
         }
-
         if want_logits {
-            add(Stage::Norm, vec![norm(m.x, m.h, self.out_norm)]);
-            add(Stage::Output, vec![gemv(self.output, m.h, m.logits, None, 0)]);
+            work.push(Group { stage: Stage::Norm, ops: vec![self.norm_op(m.x, m.h, self.out_norm, 1)], cut: false });
+            let output = self.gemv_op(self.output, m.h, m.logits, None, 0);
+            work.push(Group { stage: Stage::Output, ops: vec![output], cut: false });
         }
         work
+    }
+
+    /// One token through one layer: the token's running vector is at `x` in the state and is
+    /// updated in place; the other working vectors are the single-token ones. With
+    /// `project_kv` the token's key and value are computed and stored at `pos` in the cache;
+    /// without, they are taken to be there already (a batch stores them for all its tokens).
+    fn token_layer(&self, work: &mut Vec<Group>, il: usize, x: u32, pos: u32, project_kv: bool) {
+        let cfg = &self.cfg;
+        let m = &self.map;
+        let layer = &self.layers[il];
+        let (ff, hd, kv) = (cfg.n_ff as u32, cfg.head_dim as u32, cfg.kv_dim() as u32);
+        let (n_head, n_head_kv, n_ctx) = (cfg.n_head as u32, cfg.n_head_kv as u32, self.n_ctx as u32);
+        let group = n_head / n_head_kv;
+        let table = self.rope_table + pos * hd; // head_dim/2 pairs of two floats per position
+        let key_here = self.keys(il) + pos * kv;
+        let value_here = self.values(il) + pos * kv;
+
+        let norm = |src: u32, dst: u32, weight: u32| self.norm_op(src, dst, weight, 1);
+        let gemv = |mat: MatRef, x: u32, dst: u32, bias: Option<u32>, flags: u32| self.gemv_op(mat, x, dst, bias, flags);
+        let simple = |pipeline: usize, push: Vec<u8>, groups: (u32, u32, u32)| Op { pipeline, set: 0, push, groups };
+        let mut add = |stage: Stage, ops: Vec<Op>| work.push(Group { stage, ops, cut: false });
+
+        // attention: query, and this position's key and value straight into the cache
+        add(Stage::Norm, vec![norm(x, m.h, layer.attn_norm)]);
+        let mut project = vec![gemv(layer.wq, m.h, m.q, layer.bq, 0)];
+        let mut rotate = vec![simple(self.p_rope, words(&[m.q, n_head, hd, table, 0, 0]), groups(n_head * hd / 2))];
+        if project_kv {
+            project.push(gemv(layer.wk, m.h, key_here, layer.bk, DST_IS_CACHE));
+            project.push(gemv(layer.wv, m.h, value_here, layer.bv, DST_IS_CACHE));
+            rotate.push(simple(self.p_rope, words(&[key_here, n_head_kv, hd, table, 1, 0]), groups(n_head_kv * hd / 2)));
+        }
+        add(Stage::AttnProject, project);
+        add(Stage::Rope, rotate);
+        let mut push = words(&[m.q, self.keys(il), m.scores, pos + 1, hd, kv, group, n_ctx]);
+        push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_ne_bytes());
+        add(Stage::Scores, vec![simple(self.p_scores, push, ((pos + 1).div_ceil(64), n_head, 1))]);
+        let push = words(&[m.scores, self.values(il), m.mixed, pos + 1, hd, kv, group, n_ctx]);
+        add(Stage::Mix, vec![simple(self.p_mix, push, (hd.div_ceil(64), n_head, 1))]);
+        add(Stage::AttnOut, vec![gemv(layer.wo, m.mixed, x, layer.bo, ADD_TO_DST)]);
+
+        // feed-forward
+        add(Stage::Norm, vec![norm(x, m.h, layer.ffn_norm)]);
+        add(Stage::FfnIn, vec![gemv(layer.w_gate, m.h, m.gate, None, 0), gemv(layer.w_up, m.h, m.up, None, 0)]);
+        add(Stage::Activation, vec![simple(self.p_silu, words(&[m.gate, m.up, ff]), groups(ff))]);
+        add(Stage::FfnOut, vec![gemv(layer.w_down, m.gate, x, None, ADD_TO_DST)]);
     }
 }
 
