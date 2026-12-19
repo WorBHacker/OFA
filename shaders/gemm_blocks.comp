@@ -1,0 +1,166 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+// One linear layer for a batch of tokens on the card's matrix blocks: Y = X * W^T (+ bias).
+//
+// The same product as gemm.comp, multiplied by VK_KHR_cooperative_matrix: 16 x 16 hardware
+// matrices of 16-bit floats that add up in 32-bit floats. The weights and the inputs are
+// rounded to 16-bit floats on the way in, so a result differs from gemm.comp's by about one
+// part in ten thousand; the gain is that the multiplying itself takes several times less.
+//
+// A workgroup computes a tile of the result, BM rows of W by BN tokens. It walks along the
+// rows 32 values at a time. For each step its threads unpack those 32 weights of every row of
+// the tile and fetch the same 32 inputs of every token into shared memory; then each subgroup
+// of 32 threads multiplies its part of the tile, WM rows by WN tokens, from there.
+// THREADS / 32 must be (BM / WM) * (BN / WN).
+//
+// Three things here are the way they are because of measurements on a GeForce RTX 5080:
+//  - The running sums live in shared memory and are loaded into hardware matrices and stored
+//    back around every step. A hardware matrix that stays alive across a barrier() made every
+//    multiplication six times slower.
+//  - A subgroup keeps at most eight sums (WM / 16 * WN / 16): sixteen ran six times slower.
+//  - A row of the tile takes 20 pairs in shared memory, not its 16. With rows a power of two
+//    apart, the threads of a subgroup all reach for the same banks of that memory at once;
+//    and with rows not a multiple of 16 bytes apart (17 pairs were tried), the driver loaded
+//    the wrong rows into a hardware matrix whenever its place in memory was a constant.
+//
+// Push constants and flags are those of gemm.comp. Rows past the end of the matrix and tokens
+// past the end of the batch repeat the last real one and are not stored.
+
+layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+// the same buffer read four values at a time (every vector in the state starts at a multiple of 4)
+layout(set = 0, binding = 2, std430) readonly buffer State4 { vec4 s4[]; };
+layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
+
+const uint HAS_BIAS = 1u;
+const uint ADD_TO_DST = 2u;
+const uint DST_IS_CACHE = 4u;
+
+layout(push_constant) uniform Push {
+    uint mat;         // first word of the matrix
+    uint x;           // the first token's input vector in the state
+    uint x_stride;    // a multiple of 4
+    uint dst;         // the first token's output
+    uint dst_stride;
+    uint bias;        // offset in the parameter buffer
+    uint rows;
+    uint blocks;      // blocks per row
+    uint flags;
+    uint tokens;      // tokens in the batch
+    uint first_block; // the part of every row to multiply: this block ...
+    uint n_blocks;    // ... and this many in all
+} pc;
+
+const uint LM = 16u;               // the hardware matrix is LM x LM times LM x LM
+const uint SUBGROUP = 32u;
+const uint CM = WM / LM;           // hardware matrices down a subgroup's part of the tile
+const uint CN = WN / LM;           // ... and across it
+const uint SUMS = CM * CN * 256u;  // floats of running sums per subgroup
+const uint STRIDE = 20u;           // pairs of shared memory per row or token
+
+// 32 values of every row of the tile, and the same 32 inputs of every token
+shared f16vec2 sa[BM * STRIDE];
+shared f16vec2 sb[BN * STRIDE];
+// every subgroup's sums: matrix after matrix, each row by row
+shared float sums[(THREADS / 32) * (WM / 16) * (WN / 16) * 256];
+
+#define TILE
+#include "formats.glsl"
+
+// One result: row `row` of the matrix for token `t`, when both exist.
+void store(uint row, uint t, float y) {
+    if (row >= pc.rows || t >= pc.tokens) {
+        return;
+    }
+    if ((pc.flags & HAS_BIAS) != 0u) {
+        y += params[pc.bias + row];
+    }
+    bool add = (pc.flags & ADD_TO_DST) != 0u;
+    uint o = pc.dst + t * pc.dst_stride + row;
+    if ((pc.flags & DST_IS_CACHE) != 0u) {
+        cache[o] = add ? cache[o] + y : y;
+    } else {
+        s[o] = add ? s[o] + y : y;
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tile_row = gl_WorkGroupID.y * BM;
+    uint tile_tok = gl_WorkGroupID.x * BN;
+    // this subgroup's part of the tile; the same for all of its threads, as the matrices need
+    uint part = gl_SubgroupID;
+    uint my_row = (part % (BM / WM)) * WM;
+    uint my_tok = (part / (BM / WM)) * WN;
+    uint my_sums = part * SUMS;
+
+    for (uint e = gl_SubgroupInvocationID; e < SUMS; e += SUBGROUP) {
+        sums[my_sums + e] = 0.0;
+    }
+
+    uint k_end = (pc.first_block + pc.n_blocks) * BLOCK_ELEMS;
+    for (uint k = pc.first_block * BLOCK_ELEMS; k < k_end; k += 32u) {
+        uint left = k_end - k;  // values of the row still to do; under 32 only for unblocked formats
+        // the weights: a row per thread
+        for (uint row = lid; row < BM; row += THREADS) {
+            uint r = min(tile_row + row, pc.rows - 1u);
+            vec4 v[8];
+            unpack32(pc.mat + (r * pc.blocks + k / BLOCK_ELEMS) * BLOCK_WORDS, (k % BLOCK_ELEMS) / 32u, left, v);
+            for (uint j = 0u; j < 8u; ++j) {
+                sa[row * STRIDE + j * 2u] = f16vec2(v[j].xy);
+                sa[row * STRIDE + j * 2u + 1u] = f16vec2(v[j].zw);
+            }
+        }
+        // the inputs
+        for (uint i = lid; i < BN * 8u; i += THREADS) {
+            uint tok = min(tile_tok + i / 8u, pc.tokens - 1u);
+            uint j = i % 8u;
+            vec4 x = j * 4u < left ? x4(pc.x + tok * pc.x_stride + k + j * 4u) : vec4(0.0);
+            sb[(i / 8u) * STRIDE + j * 2u] = f16vec2(x.xy);
+            sb[(i / 8u) * STRIDE + j * 2u + 1u] = f16vec2(x.zw);
+        }
+        barrier();
+
+        coopmat<float, gl_ScopeSubgroup, LM, LM, gl_MatrixUseAccumulator> acc[CM * CN];
+        for (uint i = 0u; i < CM * CN; ++i) {
+            coopMatLoad(acc[i], sums, my_sums + i * 256u, LM, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint h = 0u; h < 2u; ++h) {  // 32 values are two hardware matrices deep
+            coopmat<float16_t, gl_ScopeSubgroup, LM, LM, gl_MatrixUseA> ma[CM];
+            for (uint i = 0u; i < CM; ++i) {
+                coopMatLoad(ma[i], sa, (my_row + i * LM) * STRIDE + h * 8u, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0u; j < CN; ++j) {
+                // column c of this matrix is the inputs of token my_tok + j * LM + c
+                coopmat<float16_t, gl_ScopeSubgroup, LM, LM, gl_MatrixUseB> mb;
+                coopMatLoad(mb, sb, (my_tok + j * LM) * STRIDE + h * 8u, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint i = 0u; i < CM; ++i) {
+                    acc[i * CN + j] = coopMatMulAdd(ma[i], mb, acc[i * CN + j]);
+                }
+            }
+        }
+        for (uint i = 0u; i < CM * CN; ++i) {
+            coopMatStore(acc[i], sums, my_sums + i * 256u, LM, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+    }
+
+    // matrix i * CN + j holds rows i * 16 .. and tokens j * 16 .. of the subgroup's part
+    for (uint e = gl_SubgroupInvocationID; e < SUMS; e += SUBGROUP) {
+        uint matrix = e / 256u;
+        uint at = e % 256u;
+        store(
+            tile_row + my_row + (matrix / CN) * LM + at / LM,
+            tile_tok + my_tok + (matrix % CN) * LM + at % LM,
+            sums[my_sums + e]
+        );
+    }
+}

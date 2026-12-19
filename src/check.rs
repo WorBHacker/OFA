@@ -11,8 +11,8 @@
 //! happens to use them all.
 
 use crate::engine::{
-    ADD_TO_DST, DST_IS_CACHE, GEMM_VARIANTS, GEMV_THREAD_CHOICES, HAS_BIAS, MAX_GROUPS_X, embed_shader, gemm_groups,
-    gemm_piece, gemm_shader, gemv_groups, gemv_max_threads, gemv_shader,
+    ADD_TO_DST, BLOCK_VARIANTS, DST_IS_CACHE, GEMM_VARIANTS, GEMV_THREAD_CHOICES, HAS_BIAS, MAX_GROUPS_X, embed_shader,
+    gemm_groups, gemm_piece, gemm_shader, gemm_subgroup, gemv_groups, gemv_max_threads, gemv_shader, variant_fits,
 };
 use crate::gguf::TensorType;
 use crate::gpu::{Device, Gpu, Res};
@@ -202,7 +202,7 @@ const BATCH_ROOM: usize = 32;
 /// bias into the cache.
 fn check_batch(dev: &Device, ty: TensorType, variant: (u32, u32), rng: &mut Rng) -> Res<f64> {
     let layout = pack::layout(ty).ok_or("no device layout")?;
-    let gemm = dev.pipeline(gemm_shader(ty, variant).ok_or("no shader")?, &[], 4, None, 48, 1)?;
+    let gemm = dev.pipeline(gemm_shader(ty, variant).ok_or("no shader")?, &[], 4, gemm_subgroup(variant), 48, 1)?;
     let mut worst = 0f64;
     let mut run_shape = |shape: &Shape, pieces: u32| -> Res<()> {
         let (rows, cols) = (shape.rows, shape.cols);
@@ -343,37 +343,45 @@ pub fn run(gpu: &Gpu, only: Option<usize>) -> Res<()> {
                     }
                 }
             }
-            // the batch shader: every variant, over the first two shapes, in one dispatch and in three
-            let (mut product, mut error) = (0f64, None);
-            for variant in GEMM_VARIANTS {
-                match check_batch(&dev, ty, variant, &mut rng) {
-                    Ok(p) => product = if p.is_finite() { product.max(p) } else { f64::INFINITY },
-                    Err(e) => {
-                        error = Some(format!("{} tokens x {} rows: {e}", variant.0, variant.1));
-                        break;
+            // the batch shaders: every variant, over the first two shapes, in one dispatch and in
+            // three; then the matrix-block variants where the device has them, which round the
+            // weights and the inputs to 16-bit floats and so are held to a looser bound
+            let blocks: Vec<(u32, u32)> = BLOCK_VARIANTS.into_iter().filter(|v| variant_fits(*v, info)).collect();
+            for (what, variants, bound) in [("batch of 21", &GEMM_VARIANTS[..], 1e-5), ("matrix blocks", &blocks[..], 1e-3)] {
+                if variants.is_empty() {
+                    continue;
+                }
+                let (mut product, mut error) = (0f64, None);
+                for variant in variants.iter().copied() {
+                    match check_batch(&dev, ty, variant, &mut rng) {
+                        Ok(p) => product = if p.is_finite() { product.max(p) } else { f64::INFINITY },
+                        Err(e) => {
+                            error = Some(format!("{} tokens x {} rows: {e}", variant.0, variant.1));
+                            break;
+                        }
                     }
                 }
-            }
-            match error {
-                None => {
-                    let pass = product <= 1e-5;
-                    if !pass {
+                match error {
+                    None => {
+                        let pass = product <= bound;
+                        if !pass {
+                            failures += 1;
+                        }
+                        println!(
+                            "  {:<6} {:<12} {:>13} {:>9} {:>15.1e} {:>12}  {}",
+                            ty.name(),
+                            what,
+                            "both shapes",
+                            format!("{} kinds", variants.len()),
+                            product,
+                            "",
+                            if pass { "ok" } else { "FAILED" }
+                        );
+                    }
+                    Some(e) => {
                         failures += 1;
+                        println!("  {:<6} {:<12} could not run: {e}", ty.name(), what);
                     }
-                    println!(
-                        "  {:<6} {:<12} {:>13} {:>9} {:>15.1e} {:>12}  {}",
-                        ty.name(),
-                        "batch of 21",
-                        "both shapes",
-                        format!("{} kinds", GEMM_VARIANTS.len()),
-                        product,
-                        "",
-                        if pass { "ok" } else { "FAILED" }
-                    );
-                }
-                Some(e) => {
-                    failures += 1;
-                    println!("  {:<6} {:<12} could not run: {e}", ty.name(), "batch of 21");
                 }
             }
         }

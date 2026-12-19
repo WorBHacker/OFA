@@ -40,6 +40,11 @@ const FORMATS: &[(&str, &str)] = &[
 /// Must match GEMM_VARIANTS in src/engine.rs.
 const GEMM_VARIANTS: &[(u32, u32)] = &[(4, 1), (8, 1), (16, 1), (32, 1), (4, 2), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4)];
 
+/// Variants of gemm_blocks.comp: (tokens per tile, rows per tile, threads, rows per subgroup,
+/// tokens per subgroup). Must match BLOCK_VARIANTS and block_shape in src/engine.rs.
+const BLOCK_VARIANTS: &[(u32, u32, u32, u32, u32)] =
+    &[(32, 64, 64, 32, 32), (64, 64, 64, 64, 32), (32, 128, 64, 64, 32), (64, 128, 128, 64, 32)];
+
 fn compiler_name() -> &'static str {
     if cfg!(windows) { "glslangValidator.exe" } else { "glslangValidator" }
 }
@@ -99,6 +104,21 @@ fn main() {
                 "gemm.comp".into(),
                 format!("gemm_{format}_t{tokens}_r{rows}"),
                 vec![define.to_string(), format!("TQ={}", tokens / 4), format!("RB={rows}")],
+            ));
+        }
+        for (bn, bm, threads, wm, wn) in BLOCK_VARIANTS {
+            assert_eq!(threads / 32, (bm / wm) * (bn / wn), "a tile's subgroups must cover it exactly");
+            jobs.push((
+                "gemm_blocks.comp".into(),
+                format!("gemb_{format}_n{bn}_m{bm}"),
+                vec![
+                    define.to_string(),
+                    format!("BN={bn}"),
+                    format!("BM={bm}"),
+                    format!("THREADS={threads}"),
+                    format!("WM={wm}"),
+                    format!("WN={wn}"),
+                ],
             ));
         }
     }

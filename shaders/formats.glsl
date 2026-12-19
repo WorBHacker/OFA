@@ -18,6 +18,11 @@
 //                              the dot product of the row's block at word b[row] with that
 //                              token's values; xo is where the first token's values for this
 //                              block start, token t's are t * X_STRIDE further on
+// A shader that multiplies in tiles (gemm_blocks.comp) defines TILE and gets
+//   unpack32(b, i, left, v)    32 weights of a row as eight vectors: values i * 32 .. i * 32 + 31
+//                              of the block at word b (for the formats with 4-value blocks, of
+//                              the eight blocks starting there, of which only the first `left`
+//                              values exist: the rest come out as zeros)
 // The arithmetic follows ggml's dequantization, so the values are the ones llama.cpp uses.
 
 uvec4 bytes4(uint v) {
@@ -83,6 +88,15 @@ void block_accum(uint b[RB], uint xo) {
 }
 #endif
 
+#ifdef TILE
+void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
+    for (uint j = 0u; j < 8u; ++j) {
+        uint p = b + j * 4u;
+        v[j] = j * 4u < left ? uintBitsToFloat(uvec4(w[p], w[p + 1u], w[p + 2u], w[p + 3u])) : vec4(0.0);
+    }
+}
+#endif
+
 #elif defined(FMT_F16)
 
 const uint BLOCK_ELEMS = 4u;
@@ -105,6 +119,15 @@ void block_accum(uint b[RB], uint xo) {
         wv[r] = vec4(unpackHalf2x16(w[b[r]]), unpackHalf2x16(w[b[r] + 1u]));
     }
     accum(wv, xo);
+}
+#endif
+
+#ifdef TILE
+void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
+    for (uint j = 0u; j < 8u; ++j) {
+        uint p = b + j * 2u;
+        v[j] = j * 4u < left ? vec4(unpackHalf2x16(w[p]), unpackHalf2x16(w[p + 1u])) : vec4(0.0);
+    }
 }
 #endif
 
@@ -144,6 +167,17 @@ void block_accum(uint b[RB], uint xo) {
         }
         accum(lo, xo + k * 4u);
         accum(hi, xo + 16u + k * 4u);
+    }
+}
+#endif
+
+#ifdef TILE
+void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
+    float d = uintBitsToFloat(w[b]);
+    for (uint k = 0u; k < 4u; ++k) {
+        uvec4 by = bytes4(w[b + 1u + k]);
+        v[k] = vec4(ivec4(by & 0xFu) - 8) * d;
+        v[4u + k] = vec4(ivec4(by >> 4) - 8) * d;
     }
 }
 #endif
@@ -196,6 +230,20 @@ void block_accum(uint b[RB], uint xo) {
 }
 #endif
 
+#ifdef TILE
+void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
+    float d = uintBitsToFloat(w[b]);
+    uint fifth = w[b + 1u];
+    for (uint k = 0u; k < 4u; ++k) {
+        uvec4 by = bytes4(w[b + 2u + k]);
+        uvec4 top_lo = (uvec4(fifth >> (k * 4u)) >> uvec4(0u, 1u, 2u, 3u)) & 1u;
+        uvec4 top_hi = (uvec4(fifth >> (16u + k * 4u)) >> uvec4(0u, 1u, 2u, 3u)) & 1u;
+        v[k] = vec4(ivec4((by & 0xFu) | (top_lo << 4)) - 16) * d;
+        v[4u + k] = vec4(ivec4((by >> 4) | (top_hi << 4)) - 16) * d;
+    }
+}
+#endif
+
 #elif defined(FMT_Q8_0)
 
 // word 0: scale; words 1-8: 32 signed bytes; value = q * scale
@@ -223,6 +271,15 @@ void block_accum(uint b[RB], uint xo) {
             wv[r] = vec4(signed_bytes4(w[b[r] + 1u + k])) * uintBitsToFloat(w[b[r]]);
         }
         accum(wv, xo + k * 4u);
+    }
+}
+#endif
+
+#ifdef TILE
+void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
+    float d = uintBitsToFloat(w[b]);
+    for (uint k = 0u; k < 8u; ++k) {
+        v[k] = vec4(signed_bytes4(w[b + 1u + k])) * d;
     }
 }
 #endif
@@ -316,6 +373,22 @@ void block_accum(uint b[RB], uint xo) {
             accum(lo, xg + k * 4u);
             accum(hi, xg + 32u + k * 4u);
         }
+    }
+}
+#endif
+
+#ifdef TILE
+// sub-block i: the low (i even) or high (i odd) nibbles of the 32 bytes of group i / 2
+void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
+    vec2 dd = unpackHalf2x16(w[b]);  // d, dmin
+    float sc, mn;
+    scale_min(b, i, sc, mn);
+    float d = dd.x * sc;
+    float m = dd.y * mn;
+    uint qs = b + 4u + (i >> 1) * 8u;
+    uint shift = (i & 1u) * 4u;
+    for (uint k = 0u; k < 8u; ++k) {
+        v[k] = vec4((bytes4(w[qs + k]) >> shift) & 0xFu) * d - m;
     }
 }
 #endif
@@ -415,6 +488,28 @@ void block_accum(uint b[RB], uint xo) {
             accum(v2, xp + 64u + l);
             accum(v3, xp + 96u + l);
         }
+    }
+}
+#endif
+
+#ifdef TILE
+// run i: quarter i % 4 of half i / 4, all 32 values of it; its first 16 take one sub-scale
+// and its last 16 the next
+void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
+    uint half_index = i >> 2;
+    uint quarter = i & 3u;
+    uint lo = b + 5u + half_index * 16u + (quarter & 1u) * 8u;
+    uint hi = b + 37u + half_index * 8u;
+    uint nibble = (quarter >> 1) * 4u;
+    uint pair = quarter * 2u;
+    float d = uintBitsToFloat(w[b]);
+    uint sc = half_index * 8u + quarter * 2u;
+    float d0 = d * subscale(b, sc);
+    float d1 = d * subscale(b, sc + 1u);
+    for (uint k = 0u; k < 8u; ++k) {
+        uvec4 low = (bytes4(w[lo + k]) >> nibble) & 0xFu;
+        uvec4 high = (bytes4(w[hi + k]) >> pair) & 3u;
+        v[k] = vec4(ivec4(low | (high << 4)) - 32) * (k < 4u ? d0 : d1);
     }
 }
 #endif

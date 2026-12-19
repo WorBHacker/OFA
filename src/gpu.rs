@@ -130,6 +130,10 @@ pub struct DeviceInfo {
     /// The largest single buffer a shader can see (storage buffer range and allocation size limits).
     pub max_buffer_bytes: u64,
     pub max_push_constant_bytes: u32,
+    /// Bytes of shared memory one workgroup of a compute shader may declare.
+    pub max_shared_memory_bytes: u32,
+    /// The most invocations one workgroup may have.
+    pub max_workgroup_invocations: u32,
 }
 
 impl DeviceInfo {
@@ -283,6 +287,8 @@ impl Gpu {
             compute_queue_family,
             max_buffer_bytes: base.limits.max_storage_buffer_range as u64,
             max_push_constant_bytes: base.limits.max_push_constants_size,
+            max_shared_memory_bytes: base.limits.max_compute_shared_memory_size,
+            max_workgroup_invocations: base.limits.max_compute_work_group_invocations,
         };
 
         // memory heaps, with the driver's live budget where it reports one

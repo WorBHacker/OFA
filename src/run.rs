@@ -34,11 +34,13 @@ pub struct RunOptions {
     /// The most prompt tokens to put through the layers together; None for the default,
     /// 1 to feed the prompt one token at a time.
     pub batch: Option<usize>,
-    /// The batch kernel variant to use for every matrix, (tokens, rows) per thread; None for
-    /// the engine's own choice. A testing knob.
+    /// The batch kernel variant to use for every matrix: (tokens, rows) per thread, or of a
+    /// tile of matrix blocks; None for the engine's own choice. A testing knob.
     pub batch_kernel: Option<(u32, u32)>,
     /// Measure the batch kernel for this card before the prompt, however short the prompt is.
     pub tune: bool,
+    /// Multiply the prompt in 32-bit floats only, without the card's matrix blocks.
+    pub exact: bool,
 }
 
 /// The ChatML wrapping the Qwen instruct models were trained with.
@@ -185,6 +187,7 @@ pub fn run(opts: &RunOptions) -> Res<()> {
             engine_opts.batch = batch;
         }
         engine_opts.gemm_variant = opts.batch_kernel;
+        engine_opts.exact = opts.exact;
         let load_started = Instant::now();
         let mut engine = crate::engine::GpuEngine::new(gpu, info, &gguf, &cfg, n_ctx, engine_opts)?;
         eprintln!("weights on the device in {:.1} s", load_started.elapsed().as_secs_f64());
@@ -228,24 +231,27 @@ pub fn run(opts: &RunOptions) -> Res<()> {
                     let tried: Vec<String> = t.tried.iter().map(|(v, ms)| format!("{}x{} {ms:.3}", v.0, v.1)).collect();
                     let pieces: Vec<String> = t.tried_pieces.iter().map(|(p, ms)| format!("{p}: {ms:.3}")).collect();
                     let pieces = if pieces.is_empty() { String::new() } else { format!("; pieces {}", pieces.join(", ")) };
+                    let kernel = if crate::engine::uses_blocks(t.variant) {
+                        format!("matrix blocks, tiles of {} tokens x {} rows", t.variant.0, t.variant.1)
+                    } else {
+                        format!("{:>2} tokens x {} rows per thread, rows in {:>2} piece(s)", t.variant.0, t.variant.1, t.pieces)
+                    };
                     eprintln!(
-                        "  {:<5} {:>7} x {:<6} {:>2} tokens x {} rows per thread, rows in {:>2} piece(s)   (ms: {}{pieces})",
+                        "  {:<5} {:>7} x {:<6} {kernel}   (ms: {}{pieces})",
                         t.format.name(),
                         t.rows,
                         t.cols,
-                        t.variant.0,
-                        t.variant.1,
-                        t.pieces,
                         tried.join(", ")
                     );
                 }
                 if let Some(trial) = &tuning.trial {
                     eprintln!(
-                        "  the first {} layer(s) as a prompt runs them: {:.1} ms with the kernels the search found, {:.1} ms with the quick choice; the {} stay",
+                        "  the first {} layer(s) as a prompt runs them: {:.1} ms with the kernels chosen shape by shape, {:.1} ms with {}; the {} stay",
                         trial.layers,
-                        trial.searched_ms,
-                        trial.quick_ms,
-                        if trial.quick_ms < trial.searched_ms { "quick choice's" } else { "search's" }
+                        trial.chosen_ms,
+                        trial.other_ms,
+                        trial.other,
+                        if trial.other_ms < trial.chosen_ms { "latter" } else { "former" }
                     );
                 }
             }

@@ -44,7 +44,10 @@ options:
                        instead of the quick choice between two; done unasked for prompts of
                        4096 tokens and more, where it pays (run)
   --batch-kernel <t>x<r>  use this batch kernel for every matrix: t tokens (4, 8, 16, 32) by
-                       r rows (1, 2, 4) per thread, e.g. 16x2; for testing (run)
+                       r rows (1, 2, 4) per thread, e.g. 16x2; or a tile of matrix blocks,
+                       32 or 64 tokens by 64 or 128 rows, e.g. 64x128; for testing (run)
+  --exact              multiply the prompt in 32-bit floats only: no matrix blocks, which are
+                       several times faster and round to 16-bit floats on the way in (run)
   --cpu                run on the processor reference instead of a GPU (run)
   --verify             run the processor reference alongside the GPU and compare every step (run)
   --ids                print token ids (run)
@@ -62,7 +65,7 @@ struct Args {
 fn parse(args: Vec<String>) -> Result<Args, String> {
     const WITH_VALUE: [&str; 8] =
         ["--device", "--prompt", "--max-tokens", "--ctx", "--top", "--segment-mb", "--batch", "--batch-kernel"];
-    const SWITCHES: [&str; 7] = ["--validate", "--raw", "--cpu", "--verify", "--ids", "--profile", "--tune"];
+    const SWITCHES: [&str; 8] = ["--validate", "--raw", "--cpu", "--verify", "--ids", "--profile", "--tune", "--exact"];
     let mut parsed = Args { positional: Vec::new(), flags: Vec::new(), values: Vec::new() };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -131,6 +134,7 @@ fn dispatch(args: &Args) -> Result<(), String> {
             profile: args.flag("--profile"),
             batch: args.number("--batch")?,
             tune: args.flag("--tune"),
+            exact: args.flag("--exact"),
             batch_kernel: match args.value("--batch-kernel") {
                 Some(text) => Some(
                     text.split_once('x')
