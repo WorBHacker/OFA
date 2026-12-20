@@ -1,0 +1,151 @@
+#version 460
+// Attention of the current token, one workgroup per query head: the scaled dot products of the
+// head's query with the key of every position seen so far, their softmax, and the stored values
+// added up with those weights. Several query heads share one stored key/value head (grouped
+// attention).
+//
+// The invocations of a workgroup share out the positions: invocation i takes positions i,
+// i + L, i + 2L and so on, where L is the size of the workgroup. Each computes the scores of
+// its positions and keeps them in the state; the largest score of all goes round through
+// shared memory. Then, L positions at a time, each invocation turns one score into a weight
+// and puts it in shared memory, and the invocations add up the stored values with those
+// weights: they share out the output's elements, four to an invocation, and where there are
+// more invocations than that, the L positions as well. No invocation reads from the state what
+// another one wrote.
+//
+// q, the keys, the values and dst start at multiples of 4; head_dim and kv_dim are multiples
+// of 4, and head_dim is at most 4 L.
+
+// The engine makes this shader with a small workgroup and with a large one: while every
+// position has an invocation of its own the small one is quicker, and a long context needs
+// the many invocations of the large one.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;  // a power of two from 16 to MAX_L
+
+const uint MAX_L = 1024u;
+const uint LEADERS = 16u;
+
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+layout(set = 0, binding = 2, std430) buffer State4 { vec4 s4[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Cache4 { vec4 cache4[]; };
+
+// The token being computed and its position: the first two words of the parameter buffer. Work
+// recorded once for every token reads them here instead of having them in its constants.
+layout(set = 0, binding = 1, std430) readonly buffer Step { uint token; uint pos; } step;
+
+layout(push_constant) uniform Push {
+    uint q;         // query vector in the state
+    uint keys;      // this layer's keys in the cache
+    uint values;    // this layer's values in the cache
+    uint scores;    // scratch in the state: one row of n_ctx floats per head
+    uint dst;       // output in the state
+    uint n_pos;     // positions seen so far, including the current one
+    uint head_dim;
+    uint kv_dim;    // stored floats per position
+    uint group;     // query heads per stored head
+    uint n_ctx;
+    float scale;
+    uint pos_n;     // 1 when the step's position is to be added to n_pos, 0 when n_pos is final
+} pc;
+
+shared float each[MAX_L];
+shared float leader[LEADERS];
+shared vec4 lanes[MAX_L];
+
+float hsum(vec4 v) {
+    return v.x + v.y + v.z + v.w;
+}
+
+void main() {
+    uint L = gl_WorkGroupSize.x;
+    uint i = gl_LocalInvocationIndex;
+    uint head = gl_WorkGroupID.x;
+    uint stored = (head / pc.group) * pc.head_dim;  // this head's part of a position's key or value
+    uint q4 = (pc.q + head * pc.head_dim) >> 2;
+    uint k4 = (pc.keys + stored) >> 2;
+    uint v4 = (pc.values + stored) >> 2;
+    uint kv4 = pc.kv_dim >> 2;
+    uint chunks = pc.head_dim >> 2;
+    uint so = pc.scores + head * pc.n_ctx;
+    uint per_leader = L / LEADERS;
+    uint n_pos = pc.n_pos + step.pos * pc.pos_n;
+
+    // the scores of this invocation's positions
+    float top = -3.0e38;
+    for (uint t = i; t < n_pos; t += L) {
+        vec4 acc = vec4(0.0);
+        uint key = k4 + t * kv4;
+        for (uint d = 0u; d < chunks; ++d) {
+            acc += s4[q4 + d] * cache4[key + d];
+        }
+        float score = hsum(acc) * pc.scale;
+        s[so + t] = score;
+        top = max(top, score);
+    }
+
+    // the largest score of the head
+    each[i] = top;
+    barrier();
+    if (i < LEADERS) {
+        float m = each[i * per_leader];
+        for (uint j = 1u; j < per_leader; ++j) {
+            m = max(m, each[i * per_leader + j]);
+        }
+        leader[i] = m;
+    }
+    barrier();
+    top = leader[0];
+    for (uint j = 1u; j < LEADERS; ++j) {
+        top = max(top, leader[j]);
+    }
+
+    // L positions at a time: their weights, and the values added up with them. One chunk of
+    // four output elements per invocation; the `share` invocations of a chunk split the positions.
+    uint share = L / chunks;
+    uint chunk = i % chunks;
+    uint lane = i / chunks;
+    vec4 acc = vec4(0.0);
+    float part = 0.0;
+    for (uint base = 0u; base < n_pos; base += L) {
+        float weight = 0.0;
+        if (base + i < n_pos) {
+            weight = exp(s[so + base + i] - top);
+        }
+        part += weight;
+        each[i] = weight;
+        barrier();
+        if (lane < share) {
+            uint end = min(L, n_pos - base);
+            for (uint j = lane; j < end; j += share) {
+                acc += each[j] * cache4[v4 + (base + j) * kv4 + chunk];
+            }
+        }
+        barrier();
+    }
+
+    // the sum of the weights
+    each[i] = part;
+    barrier();
+    if (i < LEADERS) {
+        float sum = 0.0;
+        for (uint j = 0u; j < per_leader; ++j) {
+            sum += each[i * per_leader + j];
+        }
+        leader[i] = sum;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint j = 0u; j < LEADERS; ++j) {
+        total += leader[j];
+    }
+
+    // the invocations of a chunk put their sums together
+    lanes[i] = acc;
+    barrier();
+    if (lane == 0u) {
+        for (uint j = 1u; j < share; ++j) {
+            acc += lanes[chunk + j * chunks];
+        }
+        s4[((pc.dst + head * pc.head_dim) >> 2) + chunk] = acc / total;
+    }
+}

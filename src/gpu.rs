@@ -595,6 +595,61 @@ impl Device {
         }
     }
 
+    /// Records work once, to run any number of times with `run_recorded`.
+    pub fn prerecord(&self, fill: impl FnOnce(&Recorder)) -> Res<Recorded> {
+        unsafe {
+            let alloc = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cb = vkerr(self.dev.allocate_command_buffers(&alloc), "allocate command buffer")?[0];
+            let recorded = Recorded { cb };
+            let begun = self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default());
+            if begun.is_ok() {
+                fill(&Recorder { dev: self, cb });
+            }
+            if let Err(e) = begun.and_then(|()| self.dev.end_command_buffer(cb)) {
+                self.free_recorded(recorded);
+                return Err(format!("record a command buffer: {e:?}"));
+            }
+            Ok(recorded)
+        }
+    }
+
+    /// Writes `data` at the start of `target`, a buffer on the card, then runs the recorded
+    /// work, and waits. Returns the time from submit to completion.
+    pub fn run_recorded(&self, recorded: &Recorded, target: &Buffer, data: &[u8]) -> Res<Duration> {
+        unsafe {
+            let alloc = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let first = vkerr(self.dev.allocate_command_buffers(&alloc), "allocate command buffer")?[0];
+            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            vkerr(self.dev.begin_command_buffer(first, &begin), "begin command buffer")?;
+            Recorder { dev: self, cb: first }.update(target, data);
+            vkerr(self.dev.end_command_buffer(first), "end command buffer")?;
+            let fence = vkerr(self.dev.create_fence(&vk::FenceCreateInfo::default(), None), "create fence")?;
+            let cbs = [first, recorded.cb];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            let start = Instant::now();
+            let submitted = self.dev.queue_submit(self.queue, &submit, fence);
+            let waited = match submitted {
+                Ok(()) => self.dev.wait_for_fences(&[fence], true, 60_000_000_000),
+                Err(e) => Err(e),
+            };
+            let elapsed = start.elapsed();
+            self.dev.destroy_fence(fence, None);
+            self.dev.free_command_buffers(self.pool, &[first]);
+            vkerr(waited, "run on the GPU")?;
+            Ok(elapsed)
+        }
+    }
+
+    pub fn free_recorded(&self, recorded: Recorded) {
+        unsafe { self.dev.free_command_buffers(self.pool, &[recorded.cb]) };
+    }
+
     pub fn upload(&self, target: &Buffer, data: &[u8]) -> Res<()> {
         self.upload_at(target, 0, data)
     }
@@ -799,6 +854,11 @@ impl Device {
     }
 }
 
+/// Work recorded once by `Device::prerecord`.
+pub struct Recorded {
+    cb: vk::CommandBuffer,
+}
+
 /// One command buffer being filled. Work recorded here runs in order when the buffer is submitted.
 pub struct Recorder<'a> {
     dev: &'a Device,
@@ -836,6 +896,26 @@ impl Recorder<'_> {
                 self.cb,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Writes a few bytes (a multiple of 4) at the start of a buffer on the card and makes
+    /// them visible to the shaders that follow.
+    pub fn update(&self, target: &Buffer, data: &[u8]) {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+        unsafe {
+            self.dev.dev.cmd_update_buffer(self.cb, target.buf, 0, data);
+            self.dev.dev.cmd_pipeline_barrier(
+                self.cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &barrier,
                 &[],

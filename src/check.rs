@@ -11,7 +11,7 @@
 //! happens to use them all.
 
 use crate::engine::{
-    ADD_TO_DST, BLOCK_VARIANTS, DST_IS_CACHE, GEMM_VARIANTS, GEMV_THREAD_CHOICES, HAS_BIAS, MAX_GROUPS_X, embed_shader,
+    ADD_TO_DST, BLOCK_VARIANTS, DST_IS_CACHE, GEMM_VARIANTS, GEMV_ROWS, GEMV_THREAD_CHOICES, HAS_BIAS, MAX_GROUPS_X, embed_shader,
     gemm_groups, gemm_piece, gemm_shader, gemm_subgroup, gemv_groups, gemv_max_threads, gemv_shader, variant_fits,
 };
 use crate::gguf::TensorType;
@@ -108,20 +108,28 @@ fn words(values: &[u32]) -> Vec<u8> {
 }
 
 /// Largest error of the product relative to its magnitude, and largest relative error of the
-/// unpacked row, with `threads` invocations per row.
-fn check_format(dev: &Device, ty: TensorType, shape: &Shape, threads: u32, rng: &mut Rng) -> Res<(f64, f64)> {
+/// unpacked row, with `threads` invocations per set of `at_once` rows. The product is checked
+/// three ways: plain, with a bias into the cache, and as the paired kernel computes it for a
+/// feed-forward block, silu(A x) * (B x) with a second random matrix B.
+fn check_format(dev: &Device, ty: TensorType, shape: &Shape, threads: u32, at_once: u32, rng: &mut Rng) -> Res<(f64, f64)> {
     let (rows, cols) = (shape.rows, shape.cols);
     let layout = pack::layout(ty).ok_or("no device layout")?;
     let raw = random_raw(ty, rows * cols, rng);
     let expect = dequantize(ty, &raw, rows * cols)?;
-    let packed = pack::pack(ty, &raw, rows * cols)?;
+    let mut packed = pack::pack(ty, &raw, rows * cols)?;
+    packed.resize(packed.len().next_multiple_of(4), 0); // a matrix starts at a multiple of four words
+    let second_at = packed.len() as u32;
+    let raw_second = random_raw(ty, rows * cols, rng);
+    let expect_second = dequantize(ty, &raw_second, rows * cols)?;
+    packed.extend(pack::pack(ty, &raw_second, rows * cols)?);
     let x: Vec<f32> = (0..cols).map(|_| rng.unit()).collect();
     let bias: Vec<f32> = (0..rows).map(|_| rng.unit()).collect();
     let embed_row = 5.min(rows - 1);
 
-    // the state holds the input, the product and the unpacked row, one after the other
-    let (x_at, y_at, row_at) = (0, cols, cols + rows);
-    let state_len = cols + rows + cols;
+    // the state holds the input, the product, the unpacked row and the paired product, one
+    // after the other
+    let (x_at, y_at, row_at, pair_at) = (0, cols, cols + rows, cols + rows + cols);
+    let state_len = cols + rows + cols + rows;
 
     let weights = dev.card_buffer(packed.len() as u64 * 4)?;
     let params = dev.card_buffer(rows as u64 * 4)?;
@@ -135,30 +143,37 @@ fn check_format(dev: &Device, ty: TensorType, shape: &Shape, threads: u32, rng: 
         dev.upload(&state, float_bytes(&initial))?;
         dev.upload(&cache, float_bytes(&vec![f32::NAN; rows]))?;
 
-        let gemv = dev.pipeline(gemv_shader(ty).ok_or("no shader")?, &[], 4, None, 32, 1)?;
-        let embed = match dev.pipeline(embed_shader(ty).ok_or("no shader")?, &[], 4, None, 12, 1) {
-            Ok(pipeline) => pipeline,
-            Err(e) => {
-                dev.destroy(gemv);
-                return Err(e);
+        let mut made = Vec::with_capacity(3);
+        for (spirv, push_bytes) in
+            [(gemv_shader(ty, at_once, false), 36), (gemv_shader(ty, at_once, true), 40), (embed_shader(ty), 16)]
+        {
+            match spirv.ok_or("no shader".to_string()).and_then(|spirv| dev.pipeline(spirv, &[], 4, None, push_bytes, 1)) {
+                Ok(pipeline) => made.push(pipeline),
+                Err(e) => {
+                    made.into_iter().for_each(|pipeline| dev.destroy(pipeline));
+                    return Err(e);
+                }
             }
-        };
-        for pipeline in [&gemv, &embed] {
+        }
+        let [gemv, pair, embed]: [_; 3] = made.try_into().ok().expect("three pipelines were made");
+        for pipeline in [&gemv, &pair, &embed] {
             dev.bind(pipeline, 0, &[&weights, &params, &state, &cache]);
         }
         let blocks = cols as u32 / layout.elems;
-        let groups = gemv_groups(rows as u32, threads, shape.max_groups_x);
+        let groups = gemv_groups(rows as u32, threads, at_once, shape.max_groups_x);
         let (r, b) = (rows as u32, blocks);
         let ran = dev.record(|rec| {
             // plain product into the state, and the same product plus a bias into the cache
-            rec.dispatch(&gemv, 0, &words(&[0, x_at as u32, y_at as u32, 0, r, b, 0, threads]), groups);
-            rec.dispatch(&gemv, 0, &words(&[0, x_at as u32, 0, 0, r, b, HAS_BIAS | DST_IS_CACHE, threads]), groups);
+            rec.dispatch(&gemv, 0, &words(&[0, x_at as u32, y_at as u32, 0, r, b, 0, threads, 0]), groups);
+            rec.dispatch(&gemv, 0, &words(&[0, x_at as u32, 0, 0, r, b, HAS_BIAS | DST_IS_CACHE, threads, 0]), groups);
+            rec.dispatch(&pair, 0, &words(&[0, x_at as u32, pair_at as u32, 0, r, b, 0, threads, 0, second_at]), groups);
             let first = embed_row as u32 * blocks * layout.words;
-            let push = words(&[first, row_at as u32, cols as u32]);
+            let push = words(&[first, row_at as u32, cols as u32, 0]);
             rec.dispatch(&embed, 0, &push, ((cols as u32).div_ceil(64), 1, 1));
         });
-        dev.destroy(gemv);
-        dev.destroy(embed);
+        for pipeline in [gemv, pair, embed] {
+            dev.destroy(pipeline);
+        }
         ran?;
         Ok((floats(&dev.download(&state)?), floats(&dev.download(&cache)?)))
     })();
@@ -167,19 +182,30 @@ fn check_format(dev: &Device, ty: TensorType, shape: &Shape, threads: u32, rng: 
     }
     let (state_out, cache_out) = result?;
 
-    let mut product_error = 0f64;
-    for r in 0..rows {
-        let row = &expect[r * cols..(r + 1) * cols];
+    // a row's product with the input, and the sum of the magnitudes of its terms
+    let dot = |matrix: &[f32], r: usize| -> (f64, f64) {
         let (mut sum, mut magnitude) = (0f64, 0f64);
-        for (wv, xv) in row.iter().zip(&x) {
+        for (wv, xv) in matrix[r * cols..(r + 1) * cols].iter().zip(&x) {
             let product = *wv as f64 * *xv as f64;
             sum += product;
             magnitude += product.abs();
         }
+        (sum, magnitude)
+    };
+    let mut product_error = 0f64;
+    for r in 0..rows {
+        let (sum, magnitude) = dot(&expect, r);
         for (got, want) in [(state_out[y_at + r] as f64, sum), (cache_out[r] as f64, sum + bias[r] as f64)] {
             let error = (got - want).abs() / magnitude.max(1e-30);
             product_error = if error.is_finite() { product_error.max(error) } else { f64::INFINITY };
         }
+        // the paired kernel: an error of each product within its bound moves silu(a) * b by at
+        // most this much (the slope of silu is below 1.1), with a little room where both are small
+        let (up, up_magnitude) = dot(&expect_second, r);
+        let gate = sum / (1.0 + (-sum).exp());
+        let room = 1.1 * magnitude * (up.abs() + 1e-3 * up_magnitude) + up_magnitude * (gate.abs() + 1e-3 * magnitude);
+        let error = (state_out[pair_at + r] as f64 - gate * up).abs() / room.max(1e-30);
+        product_error = if error.is_finite() { product_error.max(error) } else { f64::INFINITY };
     }
     let mut row_error = 0f64;
     for c in 0..cols {
@@ -307,15 +333,17 @@ pub fn run(gpu: &Gpu, only: Option<usize>) -> Res<()> {
                 let choices: Vec<u32> = GEMV_THREAD_CHOICES.into_iter().filter(|t| *t <= most).collect();
                 let size = format!("{} x {}", shape.rows, shape.cols);
                 let (mut product, mut row, mut error) = (0f64, 0f64, None);
-                for threads in &choices {
-                    match check_format(&dev, ty, shape, *threads, &mut rng) {
-                        Ok((p, r)) => {
-                            product = if p.is_finite() { product.max(p) } else { f64::INFINITY };
-                            row = if r.is_finite() { row.max(r) } else { f64::INFINITY };
-                        }
-                        Err(e) => {
-                            error = Some(format!("{threads} threads: {e}"));
-                            break;
+                'kinds: for at_once in GEMV_ROWS {
+                    for threads in &choices {
+                        match check_format(&dev, ty, shape, *threads, at_once, &mut rng) {
+                            Ok((p, r)) => {
+                                product = if p.is_finite() { product.max(p) } else { f64::INFINITY };
+                                row = if r.is_finite() { row.max(r) } else { f64::INFINITY };
+                            }
+                            Err(e) => {
+                                error = Some(format!("{threads} threads, {at_once} rows at once: {e}"));
+                                break 'kinds;
+                            }
                         }
                     }
                 }

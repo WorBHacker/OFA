@@ -11,13 +11,19 @@ layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
 layout(set = 0, binding = 2, std430) buffer State { float s[]; };
 layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
 
+// The token being computed and its position: the first two words of the parameter buffer. Work
+// recorded once for every token reads them here instead of having them in its constants.
+layout(set = 0, binding = 1, std430) readonly buffer Step { uint token; uint pos; } step;
+
 layout(push_constant) uniform Push {
-    uint off;       // first head
+    uint off;        // first head
     uint heads;
     uint head_dim;
-    uint table;     // the first position's (cos, sin) pairs in the parameter buffer
-    uint in_cache;  // 1: the vector lives in the key/value cache, 0: in the state
+    uint table;      // the first position's (cos, sin) pairs in the parameter buffer
+    uint in_cache;   // 1: the vector lives in the key/value cache, 0: in the state
     uint stride;
+    uint pos_off;    // added to off for every position of the step: 0 when off is final
+    uint pos_table;  // added to table for every position of the step: 0 when table is final
 } pc;
 
 void main() {
@@ -29,10 +35,10 @@ void main() {
     uint token = gl_GlobalInvocationID.y;
     uint head = idx / half_dim;
     uint i = idx % half_dim;
-    uint entry = pc.table + token * pc.head_dim + 2u * i;  // head_dim floats per position
+    uint entry = pc.table + step.pos * pc.pos_table + token * pc.head_dim + 2u * i;  // head_dim floats per position
     float c = params[entry];
     float sn = params[entry + 1u];
-    uint a = pc.off + token * pc.stride + head * pc.head_dim + i;
+    uint a = pc.off + step.pos * pc.pos_off + token * pc.stride + head * pc.head_dim + i;
     uint b = a + half_dim;
     if (pc.in_cache != 0u) {
         float x0 = cache[a];

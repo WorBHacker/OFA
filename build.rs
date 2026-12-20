@@ -18,8 +18,7 @@ const SHADERS: &[(&str, &str, &[&str])] = &[
     ("gemm_coop.comp", "gemm_coop_f16_t4", &["TM=4", "TN=4"]),
     ("rmsnorm.comp", "rmsnorm", &[]),
     ("rope.comp", "rope", &[]),
-    ("attn_scores.comp", "attn_scores", &[]),
-    ("attn_mix.comp", "attn_mix", &[]),
+    ("attn.comp", "attn", &[]),
     ("attn_softmax.comp", "attn_softmax", &[]),
     ("attn_mix_batch.comp", "attn_mix_batch", &[]),
     ("silu_mul.comp", "silu_mul", &[]),
@@ -35,6 +34,9 @@ const FORMATS: &[(&str, &str)] = &[
     ("q4_k", "FMT_Q4_K"),
     ("q6_k", "FMT_Q6_K"),
 ];
+
+/// Variants of gemv.comp: rows one invocation multiplies at once. Must match GEMV_ROWS in src/engine.rs.
+const GEMV_ROWS: &[u32] = &[1, 2, 4];
 
 /// Variants of gemm.comp: (tokens, rows) one invocation multiplies at once.
 /// Must match GEMM_VARIANTS in src/engine.rs.
@@ -98,7 +100,14 @@ fn main() {
         .collect();
     for (format, define) in FORMATS {
         jobs.push(("embed.comp".into(), format!("embed_{format}"), vec![define.to_string()]));
-        jobs.push(("gemv.comp".into(), format!("gemv_{format}"), vec![define.to_string()]));
+        for rows in GEMV_ROWS {
+            jobs.push(("gemv.comp".into(), format!("gemv_{format}_r{rows}"), vec![define.to_string(), format!("ROWS={rows}")]));
+            jobs.push((
+                "gemv.comp".into(),
+                format!("gemv_{format}_r{rows}_pair"),
+                vec![define.to_string(), format!("ROWS={rows}"), "PAIR".to_string()],
+            ));
+        }
         for (tokens, rows) in GEMM_VARIANTS {
             jobs.push((
                 "gemm.comp".into(),

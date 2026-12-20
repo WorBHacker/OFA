@@ -24,11 +24,21 @@ The code has not run on an AMD card yet.
 - On cards with matrix blocks (`VK_KHR_cooperative_matrix`) the batch is multiplied by them:
   1.8 times faster than the plain batch kernel on an RTX 5080. The blocks compute in 16-bit
   floats, so the weights and the inputs are rounded on the way in: token scores differ from
-  the reference by up to 0.03 instead of 0.0002, and every token chosen on the prompts tried
+  the reference by up to 0.03 instead of 0.0003, and every token chosen on the prompts tried
   stayed the same. `--exact` keeps to exact 32-bit multiplication.
+- Generation goes one token at a time, and there the time goes into reading the weights and
+  into waiting between steps: every step that needs the result of the one before waits for the
+  card to finish it. So a layer is eight steps, not ten: the attention of a token (scores,
+  softmax and the mixing of the values) is one shader, and the gate and up matrices together
+  with the activation are one kernel. A thread of the kernel multiplies up to four rows of a
+  matrix at once and reads the input vector once for all of them, and reads Q4_K weights 16
+  bytes at a time. On a long context the attention shader shares the positions out among
+  1024 threads per head instead of 256. The commands for the card are recorded once and
+  replayed for every token.
 - Tuning for the card: when a model loads, the engine times every matrix shape with different
-  numbers of threads per row (1 to 64) and keeps the fastest for this card. It takes 0.3 s on
-  an RTX 5080 and 0.9 s on Intel integrated graphics. For the batch kernel the engine times
+  numbers of threads per row (1 to 64) and of rows per thread (1, 2, 4) and keeps the fastest
+  for this card. It takes 0.6–1.1 s on an RTX 5080 and 1.5–3.5 s on Intel integrated
+  graphics. For the batch kernel the engine times
   a few variants before the prompt (two plain ones and, where there are matrix blocks, two on
   them) and keeps the fastest: 0.1–0.6 s. The full search (how many tokens and rows one
   thread takes, how many parts long rows are split into, what size the tiles of matrix
@@ -37,7 +47,8 @@ The code has not run on an AMD card yet.
   on the first layers of the model, run the way a prompt runs them. The full search costs as
   much as one to several batches, and on the two cards it was tried on it gained 1 to 9%.
 - `ofa check` — verifies the unpacking of every weight format on every device, for every
-  kernel: one token at a time, batched, and batched on matrix blocks.
+  kernel: one token at a time (and the paired one, for gate and up), batched, and batched on
+  matrix blocks.
 - `ofa inspect`, `ofa tokenize` — the contents of a model file and the tokens of a text.
 - `--verify` — runs the processor reference next to the GPU and compares every step. The
   reference keeps the weights compressed too and unpacks them row by row, so a 7-billion-weight
@@ -60,11 +71,11 @@ measured against on AMD cards.
 
 | Where | Generation, tokens/s | Prompt, tokens/s | Prompt one token at a time, as before |
 |---|---|---|---|
-| OFA, NVIDIA RTX 5080 | 93–96 | 1429–1443 | 97–100 |
-| OFA, NVIDIA RTX 5080, exact multiplication (`--exact`) | 93–96 | 786–788 | 97–100 |
+| OFA, NVIDIA RTX 5080 | 131–139 | 1429–1443 | 97–100 |
+| OFA, NVIDIA RTX 5080, exact multiplication (`--exact`) | 131–139 | 786–788 | 97–100 |
 | llama.cpp (Vulkan), NVIDIA RTX 5080 | 169 | 8810 | |
 | llama.cpp (CUDA), NVIDIA RTX 5080 | 171 | 9006 | |
-| OFA, Intel integrated graphics | 10.4 | 46–48 | 11.0 |
+| OFA, Intel integrated graphics | 12.7 | 46–48 | 11.0 |
 | llama.cpp (Vulkan), Intel integrated graphics | 9.6 | 124 | |
 
 Memory on the card: OFA takes 4777 MB (the engine's plan), llama.cpp on CUDA 4687 MB.
@@ -73,19 +84,23 @@ Memory on the card: OFA takes 4777 MB (the engine's plan), llama.cpp on CUDA 468
 
 | Where | Generation, tokens/s | Prompt, tokens/s | Prompt one token at a time, as before |
 |---|---|---|---|
-| OFA, NVIDIA RTX 5080 | 434–448 (200 tokens) | 10,700–11,840 | 453–462 |
-| OFA, NVIDIA RTX 5080, exact multiplication (`--exact`) | 434–448 (200 tokens) | 6810–6820 | 453–462 |
+| OFA, NVIDIA RTX 5080 | 632–700 (200 tokens) | 10,700–11,840 | 453–462 |
+| OFA, NVIDIA RTX 5080, exact multiplication (`--exact`) | 632–700 (200 tokens) | 6810–6820 | 453–462 |
 | llama.cpp (Vulkan), NVIDIA RTX 5080 | 754–760 (200 tokens) | about 53,500 | |
 | llama.cpp (CUDA), NVIDIA RTX 5080 | 841 (200 tokens) | about 57,000 | |
-| OFA, Intel integrated graphics | 84–88 (200 tokens) | 920–1010 | 107–108 |
+| OFA, Intel integrated graphics | 103–104 (200 tokens) | 920–1010 | 107–108 |
 | llama.cpp (Vulkan), Intel integrated graphics | 78 (200 tokens) | 1600 | |
 
 On the RTX 5080 llama.cpp's Vulkan build is almost level with its CUDA build, and at
-generation OFA is 1.8 times slower than it on the 7B and 1.7 times on the 0.5B. On Intel
-integrated graphics OFA already generates faster than llama.cpp: by 8% on the 7B and by 8–13%
-on the 0.5B. A 7B token takes about 10–11 ms on the RTX 5080, about 90% of it matrix-times-vector work: the
-weights are read at about 540 GB/s on average of the card's 960 GB/s. Judging by its generation
-speed, llama.cpp reads them at no less than 760 GB/s.
+generation OFA is 1.2–1.3 times slower than it on the 7B and 1.1–1.2 times on the 0.5B. On
+Intel integrated graphics OFA generates faster than llama.cpp: by 32% on the 7B and by 33% on
+the 0.5B. A 7B token takes about 7.4 ms on the RTX 5080, about 85–90% of it
+matrix-times-vector work: the weights are read at about 700 GB/s on average of the card's
+960 GB/s. Judging by its generation speed, llama.cpp reads them at no less than 760 GB/s.
+
+Generation slows down as the context grows: attention reads the keys and values of every
+earlier position. On the 7B and the RTX 5080 it is 129–138 tokens/s after a prompt of 542
+tokens and 116–124 after one of 1588.
 
 With batches the prompt became 14 times faster on the 7B and 25 times on the 0.5B on the RTX
 5080 (4 and 9 times on Intel integrated graphics), but on a long prompt OFA is still behind
@@ -100,7 +115,7 @@ memory and moving them in and out of it. The 8-bit dot product is not in the eng
 cards without matrix blocks the batch is the plain kernel's.
 
 Correctness: the GPU result matches the processor reference (token scores differ by at most
-0.0002), and the reference and the tokenizer are checked against llama.cpp. The batched path
+0.0003), and the reference and the tokenizer are checked against llama.cpp. The batched path
 is checked against the same reference, which goes one token at a time. With matrix blocks the
 scores differ by up to 0.03 (0.013 on the 7B); on prompts of 542 and 1588 tokens not one
 chosen token changed.

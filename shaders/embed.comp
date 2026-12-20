@@ -11,10 +11,15 @@ layout(set = 0, binding = 2, std430) readonly buffer State4 { vec4 s4[]; };
 
 #include "formats.glsl"
 
+// The token being computed and its position: the first two words of the parameter buffer. Work
+// recorded once for every token reads them here instead of having them in its constants.
+layout(set = 0, binding = 1, std430) readonly buffer Step { uint token; uint pos; } step;
+
 layout(push_constant) uniform Push {
-    uint row;   // first word of the row
-    uint dst;   // where in the state the row goes
-    uint n;     // row length in values
+    uint row;          // first word of the row, or with token_words of the matrix
+    uint dst;          // where in the state the row goes
+    uint n;            // row length in values
+    uint token_words;  // 0, or the words of one row: the row is then the one of the step's token
 } pc;
 
 void main() {
@@ -22,5 +27,6 @@ void main() {
     if (i >= pc.n) {
         return;
     }
-    s[pc.dst + i] = block_elem(pc.row + (i / BLOCK_ELEMS) * BLOCK_WORDS, i % BLOCK_ELEMS);
+    uint row = pc.row + step.token * pc.token_words;
+    s[pc.dst + i] = block_elem(row + (i / BLOCK_ELEMS) * BLOCK_WORDS, i % BLOCK_ELEMS);
 }

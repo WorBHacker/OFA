@@ -201,15 +201,25 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         if opts.profile {
             for t in &tuned {
                 eprintln!(
-                    "  {:<5} {:>7} x {:<6} {:>2} threads per row  {:>8.4} ms   (first guess {:>2}: {:>8.4} ms)",
+                    "  {:<5} {:>7} x {:<6} {} row(s) at once, {:>2} threads each  {:>8.4} ms   (first guess, 1 row and {:>2} threads: {:>8.4} ms)",
                     t.format.name(),
                     t.rows,
                     t.cols,
+                    t.at_once,
                     t.threads,
                     t.ms,
                     t.guess,
                     t.guess_ms
                 );
+                if let Some((threads, at_once, ms)) = t.pair {
+                    eprintln!(
+                        "        gate and up together: {} row(s) of each at once, {:>2} threads each  {:>8.4} ms for both   ({})",
+                        at_once,
+                        threads,
+                        ms,
+                        if ms <= 2.0 * t.ms { "used" } else { "not used: apart is faster" }
+                    );
+                }
             }
         }
         let thorough = opts.tune || prompt.len() >= crate::engine::TUNE_WORTH_TOKENS;
@@ -320,7 +330,6 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         logits = feed(&[next])?;
     }
     let generation_time = generation_started.elapsed();
-
     if opts.show_ids {
         println!("prompt ids   : {}", prompt.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
         println!("produced ids : {}", produced.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));

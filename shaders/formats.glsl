@@ -18,6 +18,13 @@
 //                              the dot product of the row's block at word b[row] with that
 //                              token's values; xo is where the first token's values for this
 //                              block start, token t's are t * X_STRIDE further on
+// A shader that also declares
+//   uvec4 w4[]  the weights read four words at a time, every matrix starting at a multiple of four
+// defines W4, and the formats whose blocks are a whole number of such reads (Q4_K) use them.
+// A shader that multiplies several rows by one vector (gemv.comp) defines STREAMS and gets
+//   part_dots(b, part, xo, sum)  adds to sum[], for each of STREAMS rows, the dot product of one
+//                              part of the row's block at word b[row] with the state at xo; the
+//                              state is read once for all the rows
 // A shader that multiplies in tiles (gemm_blocks.comp) defines TILE and gets
 //   unpack32(b, i, left, v)    32 weights of a row as eight vectors: values i * 32 .. i * 32 + 31
 //                              of the block at word b (for the formats with 4-value blocks, of
@@ -74,6 +81,18 @@ float part_dot(uint b, uint part, uint xo) {
     return hsum(uintBitsToFloat(uvec4(w[b], w[b + 1u], w[b + 2u], w[b + 3u])) * x4(xo));
 }
 
+#ifdef STREAMS
+#if STREAMS > 1
+#define HAS_PART_DOTS
+void part_dots(uint b[STREAMS], uint part, uint xo, inout float sum[STREAMS]) {
+    vec4 x = x4(xo);
+    for (uint r = 0u; r < STREAMS; ++r) {
+        sum[r] += dot(uintBitsToFloat(uvec4(w[b[r]], w[b[r] + 1u], w[b[r] + 2u], w[b[r] + 3u])), x);
+    }
+}
+#endif
+#endif
+
 float block_elem(uint b, uint j) {
     return uintBitsToFloat(w[b + j]);
 }
@@ -106,6 +125,18 @@ const uint PARTS = 1u;
 float part_dot(uint b, uint part, uint xo) {
     return hsum(vec4(unpackHalf2x16(w[b]), unpackHalf2x16(w[b + 1u])) * x4(xo));
 }
+
+#ifdef STREAMS
+#if STREAMS > 1
+#define HAS_PART_DOTS
+void part_dots(uint b[STREAMS], uint part, uint xo, inout float sum[STREAMS]) {
+    vec4 x = x4(xo);
+    for (uint r = 0u; r < STREAMS; ++r) {
+        sum[r] += dot(vec4(unpackHalf2x16(w[b[r]]), unpackHalf2x16(w[b[r] + 1u])), x);
+    }
+}
+#endif
+#endif
 
 float block_elem(uint b, uint j) {
     vec2 pair = unpackHalf2x16(w[b + (j >> 1)]);
@@ -147,6 +178,29 @@ float part_dot(uint b, uint part, uint xo) {
     }
     return uintBitsToFloat(w[b]) * hsum(acc);
 }
+
+#ifdef STREAMS
+#if STREAMS > 1
+#define HAS_PART_DOTS
+void part_dots(uint b[STREAMS], uint part, uint xo, inout float sum[STREAMS]) {
+    float acc[STREAMS];
+    for (uint r = 0u; r < STREAMS; ++r) {
+        acc[r] = 0.0;
+    }
+    for (uint k = 0u; k < 4u; ++k) {
+        vec4 lo = x4(xo + k * 4u);
+        vec4 hi = x4(xo + 16u + k * 4u);
+        for (uint r = 0u; r < STREAMS; ++r) {
+            uvec4 by = bytes4(w[b[r] + 1u + k]);
+            acc[r] += dot(vec4(ivec4(by & 0xFu) - 8), lo) + dot(vec4(ivec4(by >> 4) - 8), hi);
+        }
+    }
+    for (uint r = 0u; r < STREAMS; ++r) {
+        sum[r] += uintBitsToFloat(w[b[r]]) * acc[r];
+    }
+}
+#endif
+#endif
 
 float block_elem(uint b, uint j) {
     uint by = byte_at(b + 1u, j & 15u);
@@ -202,6 +256,33 @@ float part_dot(uint b, uint part, uint xo) {
     }
     return uintBitsToFloat(w[b]) * hsum(acc);
 }
+
+#ifdef STREAMS
+#if STREAMS > 1
+#define HAS_PART_DOTS
+void part_dots(uint b[STREAMS], uint part, uint xo, inout float sum[STREAMS]) {
+    float acc[STREAMS];
+    for (uint r = 0u; r < STREAMS; ++r) {
+        acc[r] = 0.0;
+    }
+    for (uint k = 0u; k < 4u; ++k) {
+        vec4 lo = x4(xo + k * 4u);
+        vec4 hi = x4(xo + 16u + k * 4u);
+        for (uint r = 0u; r < STREAMS; ++r) {
+            uint fifth = w[b[r] + 1u];
+            uvec4 by = bytes4(w[b[r] + 2u + k]);
+            uvec4 top_lo = (uvec4(fifth >> (k * 4u)) >> uvec4(0u, 1u, 2u, 3u)) & 1u;
+            uvec4 top_hi = (uvec4(fifth >> (16u + k * 4u)) >> uvec4(0u, 1u, 2u, 3u)) & 1u;
+            acc[r] += dot(vec4(ivec4((by & 0xFu) | (top_lo << 4)) - 16), lo);
+            acc[r] += dot(vec4(ivec4((by >> 4) | (top_hi << 4)) - 16), hi);
+        }
+    }
+    for (uint r = 0u; r < STREAMS; ++r) {
+        sum[r] += uintBitsToFloat(w[b[r]]) * acc[r];
+    }
+}
+#endif
+#endif
 
 float block_elem(uint b, uint j) {
     uint by = byte_at(b + 2u, j & 15u);
@@ -259,6 +340,27 @@ float part_dot(uint b, uint part, uint xo) {
     return uintBitsToFloat(w[b]) * hsum(acc);
 }
 
+#ifdef STREAMS
+#if STREAMS > 1
+#define HAS_PART_DOTS
+void part_dots(uint b[STREAMS], uint part, uint xo, inout float sum[STREAMS]) {
+    float acc[STREAMS];
+    for (uint r = 0u; r < STREAMS; ++r) {
+        acc[r] = 0.0;
+    }
+    for (uint k = 0u; k < 8u; ++k) {
+        vec4 x = x4(xo + k * 4u);
+        for (uint r = 0u; r < STREAMS; ++r) {
+            acc[r] += dot(vec4(signed_bytes4(w[b[r] + 1u + k])), x);
+        }
+    }
+    for (uint r = 0u; r < STREAMS; ++r) {
+        sum[r] += uintBitsToFloat(w[b[r]]) * acc[r];
+    }
+}
+#endif
+#endif
+
 float block_elem(uint b, uint j) {
     return float(signed_bytes4(w[b + 1u + (j >> 2)])[j & 3u]) * uintBitsToFloat(w[b]);
 }
@@ -311,6 +413,55 @@ void scale_min(uint b, uint j, out float scale, out float low) {
     low = float(mn);
 }
 
+#ifdef W4
+// The same with the weights read four words at a time (w4[], the block starting at a multiple
+// of four words): the block's first four words, which hold d, dmin and every scale and min,
+// are one read, and a part's eight words of nibbles are two.
+void scale_min(uvec4 head, uint j, out float scale, out float low) {
+    // byte i of the twelve bytes that follow the first word
+#define HEAD_BYTE(i) ((head[1u + ((i) >> 2)] >> (((i) & 3u) * 8u)) & 0xFFu)
+    uint sc;
+    uint mn;
+    if (j < 4u) {
+        sc = HEAD_BYTE(j) & 63u;
+        mn = HEAD_BYTE(j + 4u) & 63u;
+    } else {
+        uint packed = HEAD_BYTE(j + 4u);
+        sc = (packed & 0xFu) | ((HEAD_BYTE(j - 4u) >> 6) << 4);
+        mn = (packed >> 4) | ((HEAD_BYTE(j) >> 6) << 4);
+    }
+#undef HEAD_BYTE
+    scale = float(sc);
+    low = float(mn);
+}
+
+float part_dot(uint b, uint g, uint xo) {
+    uvec4 head = w4[b >> 2];
+    vec2 dd = unpackHalf2x16(head.x);  // d, dmin
+    float sc0, mn0, sc1, mn1;
+    scale_min(head, g * 2u, sc0, mn0);
+    scale_min(head, g * 2u + 1u, sc1, mn1);
+    vec4 q0 = vec4(0.0);  // sum of q * x over sub-block 2g
+    vec4 q1 = vec4(0.0);  // ... over sub-block 2g+1
+    vec4 x0 = vec4(0.0);  // sum of x over sub-block 2g
+    vec4 x1 = vec4(0.0);
+    uint qs = (b >> 2) + 1u + g * 2u;
+    uint xg = xo + g * 64u;
+    for (uint h = 0u; h < 2u; ++h) {
+        uvec4 words = w4[qs + h];
+        for (uint k = 0u; k < 4u; ++k) {
+            uvec4 by = bytes4(words[k]);
+            vec4 a = x4(xg + h * 16u + k * 4u);
+            vec4 c = x4(xg + 32u + h * 16u + k * 4u);
+            q0 += vec4(by & 0xFu) * a;
+            x0 += a;
+            q1 += vec4(by >> 4) * c;
+            x1 += c;
+        }
+    }
+    return dd.x * sc0 * hsum(q0) - dd.y * mn0 * hsum(x0) + dd.x * sc1 * hsum(q1) - dd.y * mn1 * hsum(x1);
+}
+#else
 float part_dot(uint b, uint g, uint xo) {
     vec2 dd = unpackHalf2x16(w[b]);  // d, dmin
     float sc0, mn0, sc1, mn1;
@@ -333,6 +484,76 @@ float part_dot(uint b, uint g, uint xo) {
     }
     return dd.x * sc0 * hsum(q0) - dd.y * mn0 * hsum(x0) + dd.x * sc1 * hsum(q1) - dd.y * mn1 * hsum(x1);
 }
+#endif
+
+#ifdef STREAMS
+#if STREAMS > 1
+#define HAS_PART_DOTS
+void part_dots(uint b[STREAMS], uint g, uint xo, inout float sum[STREAMS]) {
+    float q0[STREAMS];  // sum of q * x over sub-block 2g, per row
+    float q1[STREAMS];  // ... over sub-block 2g+1
+    for (uint r = 0u; r < STREAMS; ++r) {
+        q0[r] = 0.0;
+        q1[r] = 0.0;
+    }
+    vec4 x0 = vec4(0.0);  // sum of x over sub-block 2g
+    vec4 x1 = vec4(0.0);
+    uint xg = xo + g * 64u;
+#ifdef W4
+    uint qs = 1u + g * 2u;
+    for (uint h = 0u; h < 2u; ++h) {
+        uvec4 words[STREAMS];
+        for (uint r = 0u; r < STREAMS; ++r) {
+            words[r] = w4[(b[r] >> 2) + qs + h];
+        }
+        for (uint k = 0u; k < 4u; ++k) {
+            vec4 a = x4(xg + h * 16u + k * 4u);
+            vec4 c = x4(xg + 32u + h * 16u + k * 4u);
+            x0 += a;
+            x1 += c;
+            for (uint r = 0u; r < STREAMS; ++r) {
+                uvec4 by = bytes4(words[r][k]);
+                q0[r] += dot(vec4(by & 0xFu), a);
+                q1[r] += dot(vec4(by >> 4), c);
+            }
+        }
+    }
+    float s0 = hsum(x0);
+    float s1 = hsum(x1);
+    for (uint r = 0u; r < STREAMS; ++r) {
+        uvec4 head = w4[b[r] >> 2];
+        vec2 dd = unpackHalf2x16(head.x);  // d, dmin
+        float sc0, mn0, sc1, mn1;
+        scale_min(head, g * 2u, sc0, mn0);
+        scale_min(head, g * 2u + 1u, sc1, mn1);
+        sum[r] += dd.x * (sc0 * q0[r] + sc1 * q1[r]) - dd.y * (mn0 * s0 + mn1 * s1);
+    }
+#else
+    uint qs = 4u + g * 8u;
+    for (uint k = 0u; k < 8u; ++k) {
+        vec4 a = x4(xg + k * 4u);
+        vec4 c = x4(xg + 32u + k * 4u);
+        x0 += a;
+        x1 += c;
+        for (uint r = 0u; r < STREAMS; ++r) {
+            uvec4 by = bytes4(w[b[r] + qs + k]);
+            q0[r] += dot(vec4(by & 0xFu), a);
+            q1[r] += dot(vec4(by >> 4), c);
+        }
+    }
+    float s0 = hsum(x0);
+    float s1 = hsum(x1);
+    for (uint r = 0u; r < STREAMS; ++r) {
+        vec2 dd = unpackHalf2x16(w[b[r]]);  // d, dmin
+        float sc0, mn0, sc1, mn1;
+        scale_min(b[r], g * 2u, sc0, mn0);
+        scale_min(b[r], g * 2u + 1u, sc1, mn1);
+        sum[r] += dd.x * (sc0 * q0[r] + sc1 * q1[r]) - dd.y * (mn0 * s0 + mn1 * s1);
+    }
+#endif
+}
+#endif
+#endif
 
 float block_elem(uint b, uint j) {
     vec2 dd = unpackHalf2x16(w[b]);
@@ -436,6 +657,52 @@ float part_dot(uint b, uint p, uint xo) {
     return uintBitsToFloat(w[b]) * total;
 }
 
+#ifdef STREAMS
+#if STREAMS > 1
+#define HAS_PART_DOTS
+void part_dots(uint b[STREAMS], uint p, uint xo, inout float sum[STREAMS]) {
+    uint half_index = p >> 1;
+    uint run = p & 1u;
+    uint lo = 5u + half_index * 16u;
+    uint hi = 37u + half_index * 8u;
+    uint xp = xo + half_index * 128u;
+    float a0[STREAMS];
+    float a1[STREAMS];
+    float a2[STREAMS];
+    float a3[STREAMS];
+    for (uint r = 0u; r < STREAMS; ++r) {
+        a0[r] = 0.0;
+        a1[r] = 0.0;
+        a2[r] = 0.0;
+        a3[r] = 0.0;
+    }
+    for (uint k = 0u; k < 4u; ++k) {
+        uint lw = run * 4u + k;
+        uint l = lw * 4u;
+        vec4 v0 = x4(xp + l);
+        vec4 v1 = x4(xp + 32u + l);
+        vec4 v2 = x4(xp + 64u + l);
+        vec4 v3 = x4(xp + 96u + l);
+        for (uint r = 0u; r < STREAMS; ++r) {
+            uvec4 A = bytes4(w[b[r] + lo + lw]);
+            uvec4 B = bytes4(w[b[r] + lo + 8u + lw]);
+            uvec4 H = bytes4(w[b[r] + hi + lw]);
+            a0[r] += dot(vec4(ivec4((A & 0xFu) | ((H & 3u) << 4)) - 32), v0);
+            a1[r] += dot(vec4(ivec4((B & 0xFu) | (((H >> 2) & 3u) << 4)) - 32), v1);
+            a2[r] += dot(vec4(ivec4((A >> 4) | (((H >> 4) & 3u) << 4)) - 32), v2);
+            a3[r] += dot(vec4(ivec4((B >> 4) | (((H >> 6) & 3u) << 4)) - 32), v3);
+        }
+    }
+    uint sc = half_index * 8u + run;
+    for (uint r = 0u; r < STREAMS; ++r) {
+        float total = subscale(b[r], sc) * a0[r] + subscale(b[r], sc + 2u) * a1[r];
+        total += subscale(b[r], sc + 4u) * a2[r] + subscale(b[r], sc + 6u) * a3[r];
+        sum[r] += uintBitsToFloat(w[b[r]]) * total;
+    }
+}
+#endif
+#endif
+
 float block_elem(uint b, uint j) {
     uint half_index = j >> 7;
     uint quarter = (j & 127u) >> 5;
@@ -516,4 +783,15 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 
 #else
 #error no weight format selected
+#endif
+
+#ifdef STREAMS
+#ifndef HAS_PART_DOTS
+// a single row
+void part_dots(uint b[STREAMS], uint part, uint xo, inout float sum[STREAMS]) {
+    for (uint r = 0u; r < STREAMS; ++r) {
+        sum[r] += part_dot(b[r], part, xo);
+    }
+}
+#endif
 #endif

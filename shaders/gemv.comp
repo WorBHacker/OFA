@@ -2,18 +2,36 @@
 #extension GL_GOOGLE_include_directive : require
 // One linear layer for one token: y = W * x (+ bias).
 //
-// W stays in the model file's compressed format (formats.glsl). A workgroup of 64 invocations
-// computes 64 / threads rows. The `threads` invocations of one row split it into parts and take
-// every threads-th part, so neighbouring invocations read neighbouring memory; their partial
-// sums are then added up in shared memory. Workgroups may be laid out in two dimensions when a
-// matrix has more rows than one dimension of a dispatch allows.
+// W stays in the model file's compressed format (formats.glsl). An invocation multiplies ROWS
+// rows at once, so the input is read once for all of them. A workgroup of 64 invocations
+// computes ROWS * 64 / threads rows. The `threads` invocations of one set of rows split the
+// rows into parts and take every threads-th part, so neighbouring invocations read neighbouring
+// memory; their partial sums are then added up in shared memory. Workgroups may be laid out in
+// two dimensions when a matrix has more rows than one dimension of a dispatch allows.
 //
 // The result is stored in the state, added to the state (a residual connection) or stored in
 // the key/value cache.
+//
+// With PAIR the shader multiplies two matrices of one shape by the same input, the gate and
+// the up matrix of a feed-forward block, and stores silu(gate) * up: the input is read once
+// for both, and the activation needs no pass of its own.
+
+#ifndef ROWS
+#define ROWS 1
+#endif
+// the rows an invocation works on at once, of one matrix or of two
+#ifdef PAIR
+#define STREAMS (ROWS * 2)
+#else
+#define STREAMS ROWS
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
+// the same buffer read four words at a time (every matrix starts at a multiple of four words)
+layout(set = 0, binding = 0, std430) readonly buffer Weights4 { uvec4 w4[]; };
+#define W4
 layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
 layout(set = 0, binding = 2, std430) buffer State { float s[]; };
 // the same buffer read four values at a time (every vector in the state starts at a multiple of 4)
@@ -21,6 +39,10 @@ layout(set = 0, binding = 2, std430) readonly buffer State4 { vec4 s4[]; };
 layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
 
 #include "formats.glsl"
+
+// The token being computed and its position: the first two words of the parameter buffer. Work
+// recorded once for every token reads them here instead of having them in its constants.
+layout(set = 0, binding = 1, std430) readonly buffer Step { uint token; uint pos; } step;
 
 const uint HAS_BIAS = 1u;
 const uint ADD_TO_DST = 2u;
@@ -34,48 +56,83 @@ layout(push_constant) uniform Push {
     uint rows;
     uint blocks;   // blocks per row
     uint flags;
-    uint threads;  // invocations per row: a power of two, at most 64
+    uint threads;  // invocations per set of rows: a power of two, at most 64
+    uint pos_dst;  // added to dst for every position of the step: 0 when dst is final
+#ifdef PAIR
+    uint second;   // first word of the second matrix, in the same buffer
+#endif
 } pc;
 
-shared float partial[64];
+shared float partial[64 * STREAMS];
 
 void main() {
     uint id = gl_LocalInvocationIndex;
     uint lane = id & (pc.threads - 1u);
     uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint r = group * (64u / pc.threads) + id / pc.threads;
+    uint first = (group * (64u / pc.threads) + id / pc.threads) * ROWS;
 
-    float sum = 0.0;
-    if (r < pc.rows) {
-        uint row = pc.mat + r * pc.blocks * BLOCK_WORDS;
+    float sum[STREAMS];
+    for (uint r = 0u; r < STREAMS; ++r) {
+        sum[r] = 0.0;
+    }
+    if (first < pc.rows) {
+        uint row_words = pc.blocks * BLOCK_WORDS;
+        uint row[STREAMS];
+        for (uint r = 0u; r < ROWS; ++r) {
+            // rows past the last one read the last one again; their sums are not stored
+            uint at = min(first + r, pc.rows - 1u) * row_words;
+            row[r] = pc.mat + at;
+#ifdef PAIR
+            row[ROWS + r] = pc.second + at;
+#endif
+        }
         uint parts = pc.blocks * PARTS;
         for (uint p = lane; p < parts; p += pc.threads) {
             uint b = p / PARTS;
-            sum += part_dot(row + b * BLOCK_WORDS, p % PARTS, pc.x + b * BLOCK_ELEMS);
+            uint at[STREAMS];
+            for (uint r = 0u; r < STREAMS; ++r) {
+                at[r] = row[r] + b * BLOCK_WORDS;
+            }
+            part_dots(at, p % PARTS, pc.x + b * BLOCK_ELEMS, sum);
         }
     }
 
     // every invocation reaches the barriers, including those past the last row
-    partial[id] = sum;
+    for (uint r = 0u; r < STREAMS; ++r) {
+        partial[id * STREAMS + r] = sum[r];
+    }
     barrier();
     for (uint stride = pc.threads >> 1; stride > 0u; stride >>= 1) {
         if (lane < stride) {
-            partial[id] += partial[id + stride];
+            for (uint r = 0u; r < STREAMS; ++r) {
+                partial[id * STREAMS + r] += partial[(id + stride) * STREAMS + r];
+            }
         }
         barrier();
     }
 
-    if (lane == 0u && r < pc.rows) {
-        float y = partial[id];
-        if ((pc.flags & HAS_BIAS) != 0u) {
-            y += params[pc.bias + r];
-        }
-        if ((pc.flags & DST_IS_CACHE) != 0u) {
-            cache[pc.dst + r] = y;
-        } else if ((pc.flags & ADD_TO_DST) != 0u) {
-            s[pc.dst + r] += y;
-        } else {
-            s[pc.dst + r] = y;
+    if (lane == 0u) {
+        uint dst = pc.dst + step.pos * pc.pos_dst;
+        for (uint r = 0u; r < ROWS; ++r) {
+            uint out_row = first + r;
+            if (out_row >= pc.rows) {
+                break;
+            }
+            float y = partial[id * STREAMS + r];
+#ifdef PAIR
+            s[dst + out_row] = y / (1.0 + exp(-y)) * partial[id * STREAMS + ROWS + r];
+#else
+            if ((pc.flags & HAS_BIAS) != 0u) {
+                y += params[pc.bias + out_row];
+            }
+            if ((pc.flags & DST_IS_CACHE) != 0u) {
+                cache[dst + out_row] = y;
+            } else if ((pc.flags & ADD_TO_DST) != 0u) {
+                s[dst + out_row] += y;
+            } else {
+                s[dst + out_row] = y;
+            }
+#endif
         }
     }
 }
