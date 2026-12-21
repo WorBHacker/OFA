@@ -25,7 +25,20 @@ The code has not run on an AMD card yet.
   1.8 times faster than the plain batch kernel on an RTX 5080. The blocks compute in 16-bit
   floats, so the weights and the inputs are rounded on the way in: token scores differ from
   the reference by up to 0.03 instead of 0.0003, and every token chosen on the prompts tried
-  stayed the same. `--exact` keeps to exact 32-bit multiplication.
+  stayed the same.
+- On cards with a hardware 8-bit dot product (the DOT class in `ofa probe`) the batch is
+  multiplied in integers. The inputs are rounded to 8-bit integers, 32 values to a shared
+  scale. The weights of the quantized formats (Q4_0, Q5_0, Q8_0, Q4_K, Q6_K) are small
+  integers already, so their scales are applied once per 32 values (per 16 for Q6_K) instead
+  of to every weight. One instruction of the card multiplies four pairs of such numbers and
+  adds up the products. On Intel integrated graphics the prompt became 2.7 times faster on the
+  7B and 2.3 times on the 0.5B. The price of that speed is the rounding of the inputs: token
+  scores differ from the reference by up to 0.56 (up to 0.03 with matrix blocks), and every
+  token chosen on the prompts tried stayed the same. llama.cpp rounds the inputs to 8 bits the
+  same way (its `mul_mmq` shaders).
+- Which kernel each matrix gets (exact, matrix blocks or 8-bit) the engine decides by timing
+  them on the card. The 8-bit kernel replaces matrix blocks only when it is at least a
+  quarter faster. `--exact` keeps to exact 32-bit multiplication.
 - Generation goes one token at a time, and there the time goes into reading the weights and
   into waiting between steps: every step that needs the result of the one before waits for the
   card to finish it. So a layer is eight steps, not ten: the attention of a token (scores,
@@ -39,16 +52,19 @@ The code has not run on an AMD card yet.
   numbers of threads per row (1 to 64) and of rows per thread (1, 2, 4) and keeps the fastest
   for this card. It takes 0.6–1.1 s on an RTX 5080 and 1.5–3.5 s on Intel integrated
   graphics. For the batch kernel the engine times
-  a few variants before the prompt (two plain ones and, where there are matrix blocks, two on
-  them) and keeps the fastest: 0.1–0.6 s. The full search (how many tokens and rows one
-  thread takes, how many parts long rows are split into, what size the tiles of matrix
-  blocks are) runs with `--tune` or for prompts of 4096 tokens and more. Timing one product
+  a few variants before the prompt (two plain ones; where there are matrix blocks, two on
+  them; where there is an 8-bit dot product, three 8-bit ones) and keeps the fastest: 0.1–1.8 s.
+  The full search (how many tokens and rows one thread of the plain and of the 8-bit kernel
+  takes, how many parts long rows are split into, what size the tiles of matrix blocks are)
+  runs with `--tune` or for prompts of 4096 tokens and more. Timing one product
   alone does not always show how a kernel behaves inside a batch, so the choice is checked
   on the first layers of the model, run the way a prompt runs them. The full search costs as
   much as one to several batches, and on the two cards it was tried on it gained 1 to 9%.
 - `ofa check` — verifies the unpacking of every weight format on every device, for every
-  kernel: one token at a time (and the paired one, for gate and up), batched, and batched on
-  matrix blocks.
+  kernel: one token at a time (and the paired one, for gate and up), batched, batched on
+  matrix blocks, and 8-bit. For the 8-bit kernel the rounding of the inputs, the kernel itself
+  (against the processor with the same 8-bit inputs, to 32-bit float precision) and the cost
+  of the rounding are checked apart.
 - `ofa inspect`, `ofa tokenize` — the contents of a model file and the tokens of a text.
 - `--verify` — runs the processor reference next to the GPU and compares every step. The
   reference keeps the weights compressed too and unpacks them row by row, so a 7-billion-weight
@@ -65,7 +81,9 @@ at once.
 and llama.cpp were measured one after the other. The prompt is a text of 542 tokens
 (llama.cpp: `llama-bench -p 512`); generation follows a short prompt. llama.cpp is the
 official b11899 builds for Vulkan and for CUDA; the Vulkan build is the one OFA will be
-measured against on AMD cards.
+measured against on AMD cards. The prompt on Intel integrated graphics was measured again on
+21 December 2026, when the 8-bit kernel went into the engine: several runs, taking turns with
+the previous version and with `--exact`.
 
 **Qwen2.5-7B-Instruct (Q4_K_M, 4.68 GB file), 300 generated tokens:**
 
@@ -75,7 +93,8 @@ measured against on AMD cards.
 | OFA, NVIDIA RTX 5080, exact multiplication (`--exact`) | 131–139 | 786–788 | 97–100 |
 | llama.cpp (Vulkan), NVIDIA RTX 5080 | 169 | 8810 | |
 | llama.cpp (CUDA), NVIDIA RTX 5080 | 171 | 9006 | |
-| OFA, Intel integrated graphics | 12.7 | 46–48 | 11.0 |
+| OFA, Intel integrated graphics (8-bit kernel) | 12.7 | 126–133 | 11.0 |
+| OFA, Intel integrated graphics, exact multiplication (`--exact`) | 12.7 | 46–47 | 11.0 |
 | llama.cpp (Vulkan), Intel integrated graphics | 9.6 | 124 | |
 
 Memory on the card: OFA takes 4777 MB (the engine's plan), llama.cpp on CUDA 4687 MB.
@@ -88,7 +107,8 @@ Memory on the card: OFA takes 4777 MB (the engine's plan), llama.cpp on CUDA 468
 | OFA, NVIDIA RTX 5080, exact multiplication (`--exact`) | 632–700 (200 tokens) | 6810–6820 | 453–462 |
 | llama.cpp (Vulkan), NVIDIA RTX 5080 | 754–760 (200 tokens) | about 53,500 | |
 | llama.cpp (CUDA), NVIDIA RTX 5080 | 841 (200 tokens) | about 57,000 | |
-| OFA, Intel integrated graphics | 103–104 (200 tokens) | 920–1010 | 107–108 |
+| OFA, Intel integrated graphics (8-bit kernel) | 103–104 (200 tokens) | 2290–2360 | 107–108 |
+| OFA, Intel integrated graphics, exact multiplication (`--exact`) | 103–104 (200 tokens) | 990–1000 | 107–108 |
 | llama.cpp (Vulkan), Intel integrated graphics | 78 (200 tokens) | 1600 | |
 
 On the RTX 5080 llama.cpp's Vulkan build is almost level with its CUDA build, and at
@@ -103,22 +123,27 @@ earlier position. On the 7B and the RTX 5080 it is 129–138 tokens/s after a pr
 tokens and 116–124 after one of 1588.
 
 With batches the prompt became 14 times faster on the 7B and 25 times on the 0.5B on the RTX
-5080 (4 and 9 times on Intel integrated graphics), but on a long prompt OFA is still behind
-llama.cpp: 4.7–6 times on the RTX 5080 and 1.6–2.7 times on Intel integrated graphics. On a
-prompt of 1588 tokens the RTX 5080 reads 1494 tokens/s on the 7B and about 12,000 on the 0.5B.
+5080, and 12 and 22 times on Intel integrated graphics with the 8-bit kernel. On the RTX 5080
+OFA is still 4.7–6 times behind llama.cpp on a long prompt. On Intel integrated graphics it
+now reads the prompt faster than llama.cpp: by 2–7% on the 7B (126–133 tokens/s against 124)
+and by 43–47% on the 0.5B (2290–2360 against 1600). On a prompt of 1588 tokens the RTX 5080
+reads 1494 tokens/s on the 7B and about 12,000 on the 0.5B.
 
 In a batch the time no longer goes into reading the weights but into arithmetic. The plain
 batch kernel does about 5.2 trillion multiply-adds per second on the RTX 5080, the kernel on
 matrix blocks about 9.4. The blocks themselves do about 31 trillion on uncompressed weights
 in `ofa bench`; the difference goes into unpacking the weights into a workgroup's shared
-memory and moving them in and out of it. The 8-bit dot product is not in the engine yet: on
-cards without matrix blocks the batch is the plain kernel's.
+memory and moving them in and out of it. On Intel integrated graphics, on the widest matrix of
+the 7B (Q4_K, 18944 × 3584), the 8-bit kernel does about 1.07 trillion multiply-adds per
+second and the plain one 0.34. Rounding the inputs to 8 bits takes under 1% of a batch's time.
+How the 8-bit kernel does on the RTX 5080 next to the matrix blocks has not been measured yet.
 
 Correctness: the GPU result matches the processor reference (token scores differ by at most
 0.0003), and the reference and the tokenizer are checked against llama.cpp. The batched path
 is checked against the same reference, which goes one token at a time. With matrix blocks the
 scores differ by up to 0.03 (0.013 on the 7B); on prompts of 542 and 1588 tokens not one
-chosen token changed.
+chosen token changed. With the 8-bit kernel they differ by up to 0.53 on the 7B and 0.56 on
+the 0.5B (a prompt of 542 tokens and 16–24 generated); not one chosen token changed.
 
 ## Build and run
 
@@ -135,7 +160,7 @@ cargo run --release -- run model.gguf --prompt "Hello! Who are you?"
 
 Useful `run` options: `--device <index>` (as printed by `probe`), `--verify`, `--profile`,
 `--max-tokens <n>`, `--ctx <n>`, `--batch <n>` (prompt tokens at a time; 1 for one by one),
-`--tune`, `--exact` (no matrix blocks), `--cpu` (processor reference only).
+`--tune`, `--exact` (no matrix blocks and no 8-bit kernel), `--cpu` (processor reference only).
 
 ## License
 

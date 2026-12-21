@@ -1,0 +1,56 @@
+#version 460
+// The inputs of a batch's matrix products as 8-bit integers, for gemm_int8.comp.
+//
+// Every 32 values of a token's vector become 32 signed bytes and a scale: d = the largest
+// magnitude of the 32 divided by 127, byte = the value divided by d, rounded. With the scale
+// goes d times the sum of the bytes, which the weight formats with an offset or a minimum need
+// (see sub_int8 in formats.glsl).
+//
+// An invocation takes 32 values of one token: x = which 32 of the vector, y = the token.
+// The bytes of token t start t * k / 4 words after the first token's, four to a word, value
+// 4j + c in byte c of word j; its scales and sums t * k / 16 floats after the first token's,
+// a pair for every 32 values.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 2, std430) readonly buffer State4 { vec4 s4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer StateBytes { uvec4 sb4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer StateScales { vec2 sd2[]; };
+
+layout(push_constant) uniform Push {
+    uint src;         // the first token's vector, a multiple of 4
+    uint src_stride;  // from one token's vector to the next, a multiple of 4
+    uint qx;          // where the bytes go, in words: a multiple of 4
+    uint qd;          // where the scales and sums go, in floats: a multiple of 2
+    uint k;           // values per vector, a multiple of 32
+    uint tokens;
+} pc;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    if (j * 32u >= pc.k || t >= pc.tokens) {
+        return;
+    }
+    uint at = (pc.src + t * pc.src_stride + j * 32u) >> 2;
+    vec4 v[8];
+    float largest = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        v[i] = s4[at + i];
+        vec4 a = abs(v[i]);
+        largest = max(largest, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    float inv = largest > 0.0 ? 127.0 / largest : 0.0;
+    uint q[8];
+    int sum = 0;
+    for (uint i = 0u; i < 8u; ++i) {
+        ivec4 n = ivec4(round(v[i] * inv));
+        sum += n.x + n.y + n.z + n.w;
+        q[i] = uint(n.x & 0xFF) | (uint(n.y & 0xFF) << 8) | (uint(n.z & 0xFF) << 16) | (uint(n.w & 0xFF) << 24);
+    }
+    uint o = ((pc.qx + t * (pc.k >> 2)) >> 2) + j * 2u;
+    sb4[o] = uvec4(q[0], q[1], q[2], q[3]);
+    sb4[o + 1u] = uvec4(q[4], q[5], q[6], q[7]);
+    float d = largest / 127.0;
+    sd2[(pc.qd >> 1) + t * (pc.k >> 5) + j] = vec2(d, d * float(sum));
+}

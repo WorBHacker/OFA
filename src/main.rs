@@ -44,10 +44,12 @@ options:
                        instead of the quick choice between two; done unasked for prompts of
                        4096 tokens and more, where it pays (run)
   --batch-kernel <t>x<r>  use this batch kernel for every matrix: t tokens (4, 8, 16, 32) by
-                       r rows (1, 2, 4) per thread, e.g. 16x2; or a tile of matrix blocks,
-                       32 or 64 tokens by 64 or 128 rows, e.g. 64x128; for testing (run)
-  --exact              multiply the prompt in 32-bit floats only: no matrix blocks, which are
-                       several times faster and round to 16-bit floats on the way in (run)
+                       r rows (1, 2, 4) per thread, e.g. 16x2; the same with the inputs rounded
+                       to 8-bit integers, e.g. 16x2i8; or a tile of matrix blocks, 32 or 64
+                       tokens by 64 or 128 rows, e.g. 64x128; for testing (run)
+  --exact              multiply the prompt in 32-bit floats only: no matrix blocks, which round
+                       to 16-bit floats on the way in, and no 8-bit kernel, which rounds the
+                       inputs to 8-bit integers; both are several times faster (run)
   --cpu                run on the processor reference instead of a GPU (run)
   --verify             run the processor reference alongside the GPU and compare every step (run)
   --ids                print token ids (run)
@@ -136,11 +138,9 @@ fn dispatch(args: &Args) -> Result<(), String> {
             tune: args.flag("--tune"),
             exact: args.flag("--exact"),
             batch_kernel: match args.value("--batch-kernel") {
-                Some(text) => Some(
-                    text.split_once('x')
-                        .and_then(|(t, r)| Some((t.parse().ok()?, r.parse().ok()?)))
-                        .ok_or_else(|| format!("--batch-kernel needs <tokens>x<rows>, got \"{text}\""))?,
-                ),
+                Some(text) => Some(engine::Variant::parse(text).ok_or_else(|| {
+                    format!("--batch-kernel needs <tokens>x<rows>, perhaps with i8 at the end, got \"{text}\"")
+                })?),
                 None => None,
             },
         }),

@@ -1,0 +1,137 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+// One linear layer for a batch of tokens on the card's 8-bit dot product: Y = X * W^T (+ bias).
+//
+// The same product as gemm.comp, for cards that multiply four pairs of signed 8-bit integers
+// and add up the four products in one instruction. The inputs come as quantize.comp leaves
+// them: every 32 values of a token's vector are 32 signed bytes and a scale. The weights are
+// unpacked to signed bytes as well (sub_int8 in formats.glsl): the values of a quantized format
+// are small integers already, and its scales are applied once per 32 values (per 16 for Q6_K)
+// instead of to every weight. A result differs from gemm.comp's by the rounding of the inputs
+// to 8 bits: each moves by at most half of 1/127 of the largest of its 32 values.
+//
+// An invocation takes RB rows and T tokens, as in gemm.comp: the weights of a row are read and
+// unpacked once for all the tokens, the inputs of a token once for all the rows. Workgroups:
+// x = groups of T tokens, y = 64 * RB rows each. Tokens past the end of the batch are computed
+// from whatever lies in the state and not stored, so the state must hold a whole number of
+// token groups. Rows past the end of the matrix repeat its last row and are not stored.
+//
+// The push constants are those of gemm.comp, except that the input is where quantize.comp
+// wrote the bytes and the scales, and the length of an input vector.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
+// the same buffer read four words at a time (every matrix starts at a multiple of four)
+layout(set = 0, binding = 0, std430) readonly buffer Weights4 { uvec4 w4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Params { float params[]; };
+layout(set = 0, binding = 2, std430) buffer State { float s[]; };
+layout(set = 0, binding = 2, std430) readonly buffer State4 { vec4 s4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer StateBytes { uvec4 sb4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer StateScales { vec2 sd2[]; };
+layout(set = 0, binding = 3, std430) buffer Cache { float cache[]; };
+
+// tokens and rows per invocation
+#ifndef T
+#define T 16
+#endif
+#ifndef RB
+#define RB 1
+#endif
+
+const uint HAS_BIAS = 1u;
+const uint ADD_TO_DST = 2u;
+const uint DST_IS_CACHE = 4u;
+
+layout(push_constant) uniform Push {
+    uint mat;         // first word of the matrix
+    uint qx;          // the first token's bytes in the state, in words
+    uint qd;          // the first token's scales and sums in the state, in floats
+    uint k;           // values per input vector, a multiple of 32
+    uint dst;         // the first token's output
+    uint dst_stride;
+    uint bias;        // offset in the parameter buffer
+    uint rows;
+    uint blocks;      // blocks per row
+    uint flags;
+    uint tokens;      // tokens in the batch
+    uint first_block; // the part of every row to multiply: this block ...
+    uint n_blocks;    // ... and this many in all
+} pc;
+
+#define W4
+#define INT8
+#include "formats.glsl"
+
+// one sum per row and token of the invocation
+float acc[RB][T];
+
+void main() {
+    uint first_row = (gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x) * RB;
+    uint first = gl_WorkGroupID.x * T;
+    if (first_row >= pc.rows) {
+        return;
+    }
+    uint block[RB];
+    for (uint r = 0u; r < RB; ++r) {
+        block[r] = pc.mat + (min(first_row + r, pc.rows - 1u) * pc.blocks + pc.first_block) * BLOCK_WORDS;
+        for (uint t = 0u; t < T; ++t) {
+            acc[r][t] = 0.0;
+        }
+    }
+    // a token's 32 values number j: bytes at sb4[bytes + 2 j] (two reads), scale and sum at
+    // sd2[scales + j]; the next token's are byte_stride and scale_stride further on
+    uint byte_stride = pc.k >> 4;
+    uint scale_stride = pc.k >> 5;
+    uint bytes = (pc.qx >> 2) + first * byte_stride;
+    uint scales = (pc.qd >> 1) + first * scale_stride;
+    uint j = pc.first_block * SUBS;
+    for (uint b = 0u; b < pc.n_blocks; ++b) {
+        for (uint sub = 0u; sub < SUBS; ++sub, ++j) {
+            uint q[RB][8];
+            vec2 d[RB];
+            float m[RB];
+            for (uint r = 0u; r < RB; ++r) {
+                sub_int8(block[r], sub, q[r], d[r], m[r]);
+            }
+            for (uint t = 0u; t < T; ++t) {
+                uvec4 x0 = sb4[bytes + t * byte_stride + j * 2u];
+                uvec4 x1 = sb4[bytes + t * byte_stride + j * 2u + 1u];
+                vec2 xs = sd2[scales + t * scale_stride + j];  // scale, scale times the sum of the bytes
+                for (uint r = 0u; r < RB; ++r) {
+                    int lo = dotPacked4x8EXT(int(q[r][0]), int(x0.x)) + dotPacked4x8EXT(int(q[r][1]), int(x0.y))
+                           + dotPacked4x8EXT(int(q[r][2]), int(x0.z)) + dotPacked4x8EXT(int(q[r][3]), int(x0.w));
+                    int hi = dotPacked4x8EXT(int(q[r][4]), int(x1.x)) + dotPacked4x8EXT(int(q[r][5]), int(x1.y))
+                           + dotPacked4x8EXT(int(q[r][6]), int(x1.z)) + dotPacked4x8EXT(int(q[r][7]), int(x1.w));
+                    acc[r][t] += xs.x * (d[r].x * float(lo) + d[r].y * float(hi)) - m[r] * xs.y;
+                }
+            }
+        }
+        for (uint r = 0u; r < RB; ++r) {
+            block[r] += BLOCK_WORDS;
+        }
+    }
+
+    for (uint r = 0u; r < RB; ++r) {
+        uint row = first_row + r;
+        if (row >= pc.rows) {
+            break;
+        }
+        float bias = (pc.flags & HAS_BIAS) != 0u ? params[pc.bias + row] : 0.0;
+        for (uint t = 0u; t < T; ++t) {
+            uint tok = first + t;
+            if (tok >= pc.tokens) {
+                break;
+            }
+            float y = acc[r][t] + bias;
+            uint o = pc.dst + tok * pc.dst_stride + row;
+            bool add = (pc.flags & ADD_TO_DST) != 0u;
+            if ((pc.flags & DST_IS_CACHE) != 0u) {
+                cache[o] = add ? cache[o] + y : y;
+            } else {
+                s[o] = add ? s[o] + y : y;
+            }
+        }
+    }
+}

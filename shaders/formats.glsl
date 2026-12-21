@@ -30,6 +30,16 @@
 //                              of the block at word b (for the formats with 4-value blocks, of
 //                              the eight blocks starting there, of which only the first `left`
 //                              values exist: the rest come out as zeros)
+// A shader that multiplies with 8-bit integers (gemm_int8.comp) defines INT8 and gets, for the
+// quantized formats only:
+//   SUBS                       sub-blocks of 32 values per block
+//   sub_int8(b, i, q, d, m)    sub-block i of the block at word b as eight words of four signed
+//                              bytes, value 4j + c in byte c of word j. With an input whose 32
+//                              values are bytes times a scale, the sub-block's product is the
+//                              scale times d.x * (dot product of words 0-3 with the input's
+//                              bytes) + d.y * (the same of words 4-7) - m * (sum of the bytes):
+//                              m takes off an offset or a minimum the format subtracts from
+//                              every value
 // The arithmetic follows ggml's dequantization, so the values are the ones llama.cpp uses.
 
 uvec4 bytes4(uint v) {
@@ -236,6 +246,22 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 }
 #endif
 
+#ifdef INT8
+const uint SUBS = 1u;
+
+// the nibbles as they are, 0-15; the offset of 8 is taken off through the input's sum
+void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
+    for (uint k = 0u; k < 4u; ++k) {
+        uint v = w[b + 1u + k];
+        q[k] = v & 0x0F0F0F0Fu;
+        q[4u + k] = (v >> 4) & 0x0F0F0F0Fu;
+    }
+    float scale = uintBitsToFloat(w[b]);
+    d = vec2(scale);
+    m = 8.0 * scale;
+}
+#endif
+
 #elif defined(FMT_Q5_0)
 
 // word 0: scale; word 1: the fifth bit of every value (bit j belongs to value j);
@@ -325,6 +351,28 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 }
 #endif
 
+#ifdef INT8
+const uint SUBS = 1u;
+
+// bit c of t to bit 4 of byte c: the four copies of t the product makes do not overlap
+uint fifth_bits(uint t) {
+    return ((t * 0x00204081u) & 0x01010101u) << 4;
+}
+
+// the 5-bit values as they are, 0-31; the offset of 16 is taken off through the input's sum
+void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
+    uint fifth = w[b + 1u];
+    for (uint k = 0u; k < 4u; ++k) {
+        uint v = w[b + 2u + k];
+        q[k] = (v & 0x0F0F0F0Fu) | fifth_bits((fifth >> (k * 4u)) & 0xFu);
+        q[4u + k] = ((v >> 4) & 0x0F0F0F0Fu) | fifth_bits((fifth >> (16u + k * 4u)) & 0xFu);
+    }
+    float scale = uintBitsToFloat(w[b]);
+    d = vec2(scale);
+    m = 16.0 * scale;
+}
+#endif
+
 #elif defined(FMT_Q8_0)
 
 // word 0: scale; words 1-8: 32 signed bytes; value = q * scale
@@ -383,6 +431,18 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
     for (uint k = 0u; k < 8u; ++k) {
         v[k] = vec4(signed_bytes4(w[b + 1u + k])) * d;
     }
+}
+#endif
+
+#ifdef INT8
+const uint SUBS = 1u;
+
+void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
+    for (uint k = 0u; k < 8u; ++k) {
+        q[k] = w[b + 1u + k];
+    }
+    d = vec2(uintBitsToFloat(w[b]));
+    m = 0.0;
 }
 #endif
 
@@ -614,6 +674,38 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 }
 #endif
 
+#ifdef INT8
+const uint SUBS = 8u;
+
+// sub-block i: the low (i even) or high (i odd) nibbles of the 32 bytes of group i / 2, as
+// they are; the minimum is taken off through the input's sum
+void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
+    uint shift = (i & 1u) * 4u;
+    float sc, mn;
+#ifdef W4
+    uvec4 head = w4[b >> 2];
+    vec2 dd = unpackHalf2x16(head.x);  // d, dmin
+    scale_min(head, i, sc, mn);
+    uint qs = (b >> 2) + 1u + (i >> 1) * 2u;
+    for (uint h = 0u; h < 2u; ++h) {
+        uvec4 words = w4[qs + h];
+        for (uint k = 0u; k < 4u; ++k) {
+            q[h * 4u + k] = (words[k] >> shift) & 0x0F0F0F0Fu;
+        }
+    }
+#else
+    vec2 dd = unpackHalf2x16(w[b]);  // d, dmin
+    scale_min(b, i, sc, mn);
+    uint qs = b + 4u + (i >> 1) * 8u;
+    for (uint k = 0u; k < 8u; ++k) {
+        q[k] = (w[qs + k] >> shift) & 0x0F0F0F0Fu;
+    }
+#endif
+    d = vec2(dd.x * sc);
+    m = dd.y * mn;
+}
+#endif
+
 #elif defined(FMT_Q6_K)
 
 // word 0: scale d; words 1-4: 16 signed sub-scales, one per 16 values; words 5-36: 128 bytes of
@@ -778,6 +870,30 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
         uvec4 high = (bytes4(w[hi + k]) >> pair) & 3u;
         v[k] = vec4(ivec4(low | (high << 4)) - 32) * (k < 4u ? d0 : d1);
     }
+}
+#endif
+
+#ifdef INT8
+const uint SUBS = 8u;
+
+// run i, as unpack32 takes it. The offset of 32 comes off byte by byte: for q from 0 to 63,
+// q + 96 stays within its byte, and flipping the top bit of that leaves q - 32 as a signed
+// byte. The two halves of the run have sub-scales of their own, hence d.x and d.y.
+void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
+    uint half_index = i >> 2;
+    uint quarter = i & 3u;
+    uint lo = b + 5u + half_index * 16u + (quarter & 1u) * 8u;
+    uint hi = b + 37u + half_index * 8u;
+    uint nibble = (quarter >> 1) * 4u;
+    uint pair = quarter * 2u;
+    for (uint k = 0u; k < 8u; ++k) {
+        uint v = ((w[lo + k] >> nibble) & 0x0F0F0F0Fu) | (((w[hi + k] >> pair) & 0x03030303u) << 4);
+        q[k] = (v + 0x60606060u) ^ 0x80808080u;
+    }
+    float scale = uintBitsToFloat(w[b]);
+    uint sc = half_index * 8u + quarter * 2u;
+    d = vec2(scale * subscale(b, sc), scale * subscale(b, sc + 1u));
+    m = 0.0;
 }
 #endif
 

@@ -34,12 +34,13 @@ pub struct RunOptions {
     /// The most prompt tokens to put through the layers together; None for the default,
     /// 1 to feed the prompt one token at a time.
     pub batch: Option<usize>,
-    /// The batch kernel variant to use for every matrix: (tokens, rows) per thread, or of a
-    /// tile of matrix blocks; None for the engine's own choice. A testing knob.
-    pub batch_kernel: Option<(u32, u32)>,
+    /// The batch kernel variant to use for every matrix; None for the engine's own choice.
+    /// A testing knob.
+    pub batch_kernel: Option<crate::engine::Variant>,
     /// Measure the batch kernel for this card before the prompt, however short the prompt is.
     pub tune: bool,
-    /// Multiply the prompt in 32-bit floats only, without the card's matrix blocks.
+    /// Multiply the prompt in 32-bit floats only, without the card's matrix blocks and without
+    /// rounding the inputs to 8 bits.
     pub exact: bool,
 }
 
@@ -238,13 +239,18 @@ pub fn run(opts: &RunOptions) -> Res<()> {
             }
             if opts.profile {
                 for t in tuned {
-                    let tried: Vec<String> = t.tried.iter().map(|(v, ms)| format!("{}x{} {ms:.3}", v.0, v.1)).collect();
+                    let tried: Vec<String> = t.tried.iter().map(|(v, ms)| format!("{} {ms:.3}", v.name())).collect();
                     let pieces: Vec<String> = t.tried_pieces.iter().map(|(p, ms)| format!("{p}: {ms:.3}")).collect();
                     let pieces = if pieces.is_empty() { String::new() } else { format!("; pieces {}", pieces.join(", ")) };
-                    let kernel = if crate::engine::uses_blocks(t.variant) {
-                        format!("matrix blocks, tiles of {} tokens x {} rows", t.variant.0, t.variant.1)
-                    } else {
-                        format!("{:>2} tokens x {} rows per thread, rows in {:>2} piece(s)", t.variant.0, t.variant.1, t.pieces)
+                    let v = t.variant;
+                    let kernel = match v.kind {
+                        crate::engine::Kind::Blocks => format!("matrix blocks, tiles of {} tokens x {} rows", v.tokens, v.rows),
+                        crate::engine::Kind::Int8 => {
+                            format!("{:>2} tokens x {} rows per thread, inputs rounded to 8 bits", v.tokens, v.rows)
+                        }
+                        crate::engine::Kind::Float => {
+                            format!("{:>2} tokens x {} rows per thread, rows in {:>2} piece(s)", v.tokens, v.rows, t.pieces)
+                        }
                     };
                     eprintln!(
                         "  {:<5} {:>7} x {:<6} {kernel}   (ms: {}{pieces})",

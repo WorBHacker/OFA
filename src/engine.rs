@@ -5,7 +5,10 @@
 //! A prompt is known in advance, so its tokens go through the layers together: every matrix is
 //! read and unpacked once for a whole group of tokens (shaders/gemm.comp) instead of once per
 //! token. On a card with matrix blocks the multiplying is theirs (shaders/gemm_blocks.comp),
-//! which is several times faster and rounds the weights and the inputs to 16-bit floats.
+//! which is several times faster and rounds the weights and the inputs to 16-bit floats. On a
+//! card with a hardware 8-bit dot product the inputs are rounded to 8-bit integers
+//! (shaders/quantize.comp) and multiplied by the weights' own small integers four at a time
+//! (shaders/gemm_int8.comp). Which of them a matrix gets is measured on the card.
 //! Generation feeds one token at a time (shaders/gemv.comp), where reading the weights is
 //! the cost. Every dispatch that needs the one before it waits for it to finish, and that wait
 //! costs microseconds each time, so a token's layer is eight such steps and no more: the
@@ -80,35 +83,119 @@ pub fn gemv_shader(ty: TensorType, rows: u32, pair: bool) -> Option<&'static [u8
     })
 }
 
-/// The variants of gemm.comp: (tokens, rows) one invocation multiplies at once. One shader
-/// per variant and weight format (GEMM_VARIANTS in build.rs). More tokens share the unpacking
-/// of the weights better, more rows share the reading of the inputs, and both leave the card
-/// fewer invocations to run side by side and need more registers; 32 tokens by 4 rows is left
-/// out because it ran several times slower than its neighbours on every card tried.
+/// The sizes of gemm.comp and of gemm_int8.comp: (tokens, rows) one invocation multiplies at
+/// once. One shader per size and weight format (GEMM_VARIANTS in build.rs). More tokens share
+/// the unpacking of the weights better, more rows share the reading of the inputs, and both
+/// leave the card fewer invocations to run side by side and need more registers; 32 tokens by
+/// 4 rows is left out because it ran several times slower than its neighbours on every card tried.
 pub const GEMM_VARIANTS: [(u32, u32); 10] =
     [(4, 1), (8, 1), (16, 1), (32, 1), (4, 2), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4)];
 /// The most tokens one invocation of any variant takes: the state holds whole groups of this size.
 const GEMM_MAX_TOKENS: usize = 32;
 
-/// The variants of gemm_blocks.comp, which multiplies with the card's matrix blocks: (tokens,
-/// rows) of the tile one workgroup computes. They share the variant numbering of gemm.comp: a
-/// second number of 16 or more means a tile. BLOCK_VARIANTS in build.rs gives each its threads
-/// and what a subgroup of them takes.
+/// The sizes of gemm_blocks.comp, which multiplies with the card's matrix blocks: (tokens, rows)
+/// of the tile one workgroup computes. BLOCK_VARIANTS in build.rs gives each its threads and
+/// what a subgroup of them takes.
 pub const BLOCK_VARIANTS: [(u32, u32); 4] = [(64, 128), (32, 128), (64, 64), (32, 64)];
 
-/// Whether a variant multiplies with matrix blocks.
-pub fn uses_blocks(variant: (u32, u32)) -> bool {
-    variant.1 >= 16
+/// Which shader multiplies a matrix by a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// gemm.comp: 32-bit floats; runs on every card.
+    Float,
+    /// gemm_int8.comp: the inputs rounded to 8-bit integers and multiplied by the card's packed
+    /// 8-bit dot product; for the quantized weight formats only.
+    Int8,
+    /// gemm_blocks.comp: the card's matrix blocks, which round the weights and the inputs to
+    /// 16-bit floats.
+    Blocks,
+}
+
+/// A batch kernel: its shader and its size, tokens by rows per invocation (of a tile of
+/// matrix blocks for `Kind::Blocks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub kind: Kind,
+    pub tokens: u32,
+    pub rows: u32,
+}
+
+impl Variant {
+    pub const fn float(tokens: u32, rows: u32) -> Self {
+        Self { kind: Kind::Float, tokens, rows }
+    }
+
+    pub const fn int8(tokens: u32, rows: u32) -> Self {
+        Self { kind: Kind::Int8, tokens, rows }
+    }
+
+    pub const fn blocks(tokens: u32, rows: u32) -> Self {
+        Self { kind: Kind::Blocks, tokens, rows }
+    }
+
+    /// The same size of another kind.
+    const fn as_kind(self, kind: Kind) -> Self {
+        Self { kind, ..self }
+    }
+
+    /// As `--batch-kernel` takes it: 16x2, 16x2i8 or 64x128.
+    pub fn name(&self) -> String {
+        let suffix = if self.kind == Kind::Int8 { "i8" } else { "" };
+        format!("{}x{}{suffix}", self.tokens, self.rows)
+    }
+
+    /// Reads the form `name` writes: a second number of 16 or more means a tile of matrix
+    /// blocks, "i8" at the end the 8-bit kernel.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (tokens, rest) = text.split_once('x')?;
+        let (rows, int8) = match rest.strip_suffix("i8") {
+            Some(rows) => (rows, true),
+            None => (rest, false),
+        };
+        let (tokens, rows): (u32, u32) = (tokens.parse().ok()?, rows.parse().ok()?);
+        Some(match (int8, rows >= 16) {
+            (false, false) => Self::float(tokens, rows),
+            (false, true) => Self::blocks(tokens, rows),
+            (true, false) => Self::int8(tokens, rows),
+            (true, true) => return None,
+        })
+    }
+
+    /// Whether there is a shader of this kind and size.
+    pub fn known(&self) -> bool {
+        let size = (self.tokens, self.rows);
+        match self.kind {
+            Kind::Float | Kind::Int8 => GEMM_VARIANTS.contains(&size),
+            Kind::Blocks => BLOCK_VARIANTS.contains(&size),
+        }
+    }
+
+    /// This variant for a matrix of format `ty`: the 8-bit kernel reads only the quantized
+    /// formats, so another one gets gemm.comp of the same size.
+    fn for_format(self, ty: TensorType) -> Self {
+        if self.kind == Kind::Int8 && !int8_format(ty) { self.as_kind(Kind::Float) } else { self }
+    }
 }
 
 /// Threads of a workgroup of a matrix-block variant, and the 16 x 16 sums each subgroup of 32
 /// of them keeps.
-fn block_shape(variant: (u32, u32)) -> (u32, u32) {
-    match variant {
+fn block_shape(variant: Variant) -> (u32, u32) {
+    match (variant.tokens, variant.rows) {
         (32, 64) => (64, 4),
         (64, 128) => (128, 8),
         _ => (64, 8),
     }
+}
+
+/// Whether the device multiplies four pairs of signed 8-bit integers in hardware, so that
+/// gemm_int8.comp is worth running there.
+pub fn int8_ready(info: &DeviceInfo) -> bool {
+    info.feat.int_dot && info.dot_accelerated
+}
+
+/// Whether gemm_int8.comp reads a weight format.
+pub fn int8_format(ty: TensorType) -> bool {
+    matches!(ty, TensorType::Q4_0 | TensorType::Q5_0 | TensorType::Q8_0 | TensorType::Q4K | TensorType::Q6K)
 }
 
 macro_rules! block_variants {
@@ -123,16 +210,19 @@ macro_rules! block_variants {
     };
 }
 
-/// Whether the device can run a variant: every one of gemm.comp's; and gemm_blocks.comp's
-/// where the card multiplies 16 x 16 x 16 matrices of 16-bit floats into 32-bit sums in
-/// subgroups of 32 threads, and its shared memory holds the tile (20 pairs of 16-bit floats
-/// per row and per token) and the sums.
-pub fn variant_fits(variant: (u32, u32), info: &DeviceInfo) -> bool {
-    if !uses_blocks(variant) {
-        return true;
+/// Whether the device can run a variant: every one of gemm.comp's; gemm_int8.comp's where the
+/// card has the 8-bit dot product in hardware; and gemm_blocks.comp's where the card
+/// multiplies 16 x 16 x 16 matrices of 16-bit floats into 32-bit sums in subgroups of 32
+/// threads, and its shared memory holds the tile (20 pairs of 16-bit floats per row and per
+/// token) and the sums.
+pub fn variant_fits(variant: Variant, info: &DeviceInfo) -> bool {
+    match variant.kind {
+        Kind::Float => return true,
+        Kind::Int8 => return int8_ready(info),
+        Kind::Blocks => {}
     }
     let (threads, sums) = block_shape(variant);
-    let shared_bytes = (variant.0 + variant.1) * 20 * 4 + threads / 32 * sums * 1024;
+    let shared_bytes = (variant.tokens + variant.rows) * 20 * 4 + threads / 32 * sums * 1024;
     info.coop_in_compute
         && info.feat.float16
         && info.subgroup_size == 32
@@ -148,8 +238,13 @@ pub fn variant_fits(variant: (u32, u32), info: &DeviceInfo) -> bool {
 }
 
 /// The subgroup size a variant's pipeline must be created with, when it needs one.
-pub fn gemm_subgroup(variant: (u32, u32)) -> Option<u32> {
-    uses_blocks(variant).then_some(32)
+pub fn gemm_subgroup(variant: Variant) -> Option<u32> {
+    (variant.kind == Kind::Blocks).then_some(32)
+}
+
+/// 32-bit values of a variant's push constants: gemm_int8.comp takes one more than the others.
+pub fn gemm_push_values(variant: Variant) -> u32 {
+    if variant.kind == Kind::Int8 { 13 } else { 12 }
 }
 
 macro_rules! gemm_variants {
@@ -165,45 +260,59 @@ macro_rules! gemm_variants {
 }
 
 /// The matrix-times-batch shader for a weight format and a variant.
-pub fn gemm_shader(ty: TensorType, variant: (u32, u32)) -> Option<&'static [u8]> {
-    if uses_blocks(variant) {
-        return Some(match ty {
-            TensorType::F32 => block_variants!(variant, "gemb_f32"),
-            TensorType::F16 => block_variants!(variant, "gemb_f16"),
-            TensorType::Q4_0 => block_variants!(variant, "gemb_q4_0"),
-            TensorType::Q5_0 => block_variants!(variant, "gemb_q5_0"),
-            TensorType::Q8_0 => block_variants!(variant, "gemb_q8_0"),
-            TensorType::Q4K => block_variants!(variant, "gemb_q4_k"),
-            TensorType::Q6K => block_variants!(variant, "gemb_q6_k"),
+pub fn gemm_shader(ty: TensorType, variant: Variant) -> Option<&'static [u8]> {
+    let size = (variant.tokens, variant.rows);
+    Some(match variant.kind {
+        Kind::Blocks => match ty {
+            TensorType::F32 => block_variants!(size, "gemb_f32"),
+            TensorType::F16 => block_variants!(size, "gemb_f16"),
+            TensorType::Q4_0 => block_variants!(size, "gemb_q4_0"),
+            TensorType::Q5_0 => block_variants!(size, "gemb_q5_0"),
+            TensorType::Q8_0 => block_variants!(size, "gemb_q8_0"),
+            TensorType::Q4K => block_variants!(size, "gemb_q4_k"),
+            TensorType::Q6K => block_variants!(size, "gemb_q6_k"),
             TensorType::Q5K | TensorType::Other(_) => return None,
-        });
-    }
-    Some(match ty {
-        TensorType::F32 => gemm_variants!(variant, "gemm_f32"),
-        TensorType::F16 => gemm_variants!(variant, "gemm_f16"),
-        TensorType::Q4_0 => gemm_variants!(variant, "gemm_q4_0"),
-        TensorType::Q5_0 => gemm_variants!(variant, "gemm_q5_0"),
-        TensorType::Q8_0 => gemm_variants!(variant, "gemm_q8_0"),
-        TensorType::Q4K => gemm_variants!(variant, "gemm_q4_k"),
-        TensorType::Q6K => gemm_variants!(variant, "gemm_q6_k"),
-        TensorType::Q5K | TensorType::Other(_) => return None,
+        },
+        Kind::Int8 => match ty {
+            TensorType::Q4_0 => gemm_variants!(size, "gemi_q4_0"),
+            TensorType::Q5_0 => gemm_variants!(size, "gemi_q5_0"),
+            TensorType::Q8_0 => gemm_variants!(size, "gemi_q8_0"),
+            TensorType::Q4K => gemm_variants!(size, "gemi_q4_k"),
+            TensorType::Q6K => gemm_variants!(size, "gemi_q6_k"),
+            TensorType::F32 | TensorType::F16 | TensorType::Q5K | TensorType::Other(_) => return None,
+        },
+        Kind::Float => match ty {
+            TensorType::F32 => gemm_variants!(size, "gemm_f32"),
+            TensorType::F16 => gemm_variants!(size, "gemm_f16"),
+            TensorType::Q4_0 => gemm_variants!(size, "gemm_q4_0"),
+            TensorType::Q5_0 => gemm_variants!(size, "gemm_q5_0"),
+            TensorType::Q8_0 => gemm_variants!(size, "gemm_q8_0"),
+            TensorType::Q4K => gemm_variants!(size, "gemm_q4_k"),
+            TensorType::Q6K => gemm_variants!(size, "gemm_q6_k"),
+            TensorType::Q5K | TensorType::Other(_) => return None,
+        },
     })
 }
 
-/// The attention-scores shader of a batch: gemm.comp reading the stored keys as its matrix.
-fn heads_shader(variant: (u32, u32)) -> Option<&'static [u8]> {
-    Some(gemm_variants!(variant, "gemm_heads"))
+/// The shader that rounds a batch's inputs to 8-bit integers for gemm_int8.comp.
+pub fn quantize_shader() -> &'static [u8] {
+    shader!("quantize")
 }
 
-/// The variant of gemm.comp to use for `n` tokens when `tuned` was measured to be the fastest
-/// for a full batch of `full`. A smaller batch gives the card fewer invocations to run side by
-/// side, so it takes smaller groups of tokens; and no group needs to be larger than the batch.
-fn gemm_variant_for(tuned: (u32, u32), n: u32, full: u32) -> (u32, u32) {
-    if uses_blocks(tuned) {
+/// The attention-scores shader of a batch: gemm.comp reading the stored keys as its matrix.
+fn heads_shader(variant: Variant) -> Option<&'static [u8]> {
+    Some(gemm_variants!((variant.tokens, variant.rows), "gemm_heads"))
+}
+
+/// The variant to use for `n` tokens when `tuned` was measured to be the fastest for a full
+/// batch of `full`. A smaller batch gives the card fewer invocations to run side by side, so it
+/// takes smaller groups of tokens; and no group needs to be larger than the batch.
+fn gemm_variant_for(tuned: Variant, n: u32, full: u32) -> Variant {
+    if tuned.kind == Kind::Blocks {
         // a tile computes all of its tokens, real or not: no more of them than the batch needs
-        return if n <= 32 { (32, tuned.1) } else { tuned };
+        return if n <= 32 { Variant { tokens: 32, ..tuned } } else { tuned };
     }
-    let (mut tokens, mut rows) = tuned;
+    let (mut tokens, mut rows) = (tuned.tokens, tuned.rows);
     if n * 4 <= full {
         tokens /= 2;
     }
@@ -215,7 +324,7 @@ fn gemm_variant_for(tuned: (u32, u32), n: u32, full: u32) -> (u32, u32) {
     while !GEMM_VARIANTS.contains(&(tokens, rows)) && rows > 1 {
         rows /= 2;
     }
-    (tokens, rows)
+    Variant { tokens, rows, ..tuned }
 }
 
 /// The row-unpacking shader for a weight format.
@@ -275,7 +384,7 @@ const TRIAL_LAYERS: usize = 6;
 const GEMM_CLEARLY_FASTER: f64 = 0.97;
 /// The variants of gemm.comp the attention scores of a batch may use (a full batch takes the
 /// last one), see `gemm_variant_for`.
-const HEADS_VARIANTS: [(u32, u32); 3] = [(4, 1), (8, 1), (16, 1)];
+const HEADS_VARIANTS: [Variant; 3] = [Variant::float(4, 1), Variant::float(8, 1), Variant::float(16, 1)];
 /// The attention scores of a batch take one float per token, head and position. They are kept
 /// to about this many floats: a batch whose scores would take more goes through attention a
 /// few tokens at a time.
@@ -288,12 +397,12 @@ pub struct EngineOptions {
     pub segment_bytes: u64,
     /// The most prompt tokens to put through the layers together; 0 or 1 feeds them one by one.
     pub batch: usize,
-    /// The batch kernel variant to use for every matrix, one of GEMM_VARIANTS or
-    /// BLOCK_VARIANTS. None leaves the choice to the engine: a first guess, and what
-    /// `GpuEngine::tune_gemm` measures.
-    pub gemm_variant: Option<(u32, u32)>,
+    /// The batch kernel variant to use for every matrix (a matrix whose format the 8-bit kernel
+    /// does not read gets gemm.comp of the same size). None leaves the choice to the engine: a
+    /// first guess, and what `GpuEngine::tune_gemm` measures.
+    pub gemm_variant: Option<Variant>,
     /// Multiply a batch in 32-bit floats only: no matrix blocks, which round the weights and
-    /// the inputs to 16-bit floats.
+    /// the inputs to 16-bit floats, and no 8-bit kernel, which rounds the inputs to 8 bits.
     pub exact: bool,
 }
 
@@ -306,18 +415,28 @@ impl Default for EngineOptions {
 /// The batch kernel variant used until something is measured: on a GeForce RTX 5080 and on
 /// Intel integrated graphics it was the fastest or within a fifth of the fastest for every
 /// matrix shape of the models tried.
-const GEMM_GUESS: (u32, u32) = (16, 2);
+const GEMM_GUESS: Variant = Variant::float(16, 2);
 /// A variant that asks little of a card: few sums to keep in registers. The quick form of
 /// `GpuEngine::tune_gemm` times it against the guess, because a variant too large for a card's
 /// registers runs several times slower there, and which ones are too large differs by card.
-const GEMM_MODEST: (u32, u32) = (8, 1);
+/// The same two sizes of the 8-bit kernel are timed too.
+const GEMM_MODEST: Variant = Variant::float(8, 1);
+/// A third size the quick form times for the 8-bit kernel: on Intel integrated graphics the
+/// thorough search chose it for four of the six matrix shapes of Qwen2.5 0.5B, and for the
+/// down matrices of the 7B.
+const INT8_QUICK_ALSO: Variant = Variant::int8(16, 1);
 
 /// The matrix-block variants the quick form of `GpuEngine::tune_gemm` times: the largest
 /// tile and the smallest. The thorough form times them all.
-const BLOCK_QUICK: [(u32, u32); 2] = [(64, 128), (32, 64)];
-/// A matrix-block kernel replaces an exact one only when it takes less than this much of
-/// the exact one's time: it rounds the weights and the inputs to 16-bit floats.
-const BLOCKS_CLEARLY_FASTER: f64 = 0.9;
+const BLOCK_QUICK: [Variant; 2] = [Variant::blocks(64, 128), Variant::blocks(32, 64)];
+/// A kernel that rounds (matrix blocks, the weights and the inputs to 16-bit floats; the 8-bit
+/// kernel, the inputs to 8-bit integers) replaces an exact one only when it takes less than
+/// this much of the exact one's time.
+const ROUNDING_CLEARLY_FASTER: f64 = 0.9;
+/// The 8-bit kernel replaces matrix blocks only when it takes less than this much of their
+/// time: it rounds the inputs more coarsely. On Qwen2.5 0.5B and 7B the token scores of a
+/// prompt moved from the exact ones by up to 0.56 with it, and by up to 0.03 with matrix blocks.
+const INT8_CLEARLY_FASTER: f64 = 0.75;
 /// Tiles are tried from the largest down, and a smaller one replaces a larger only when it
 /// takes less than this much of its time. On a GeForce RTX 5080 the smallest and the largest
 /// tile timed level on the widest matrices of a 7B model, product by product, and a batch
@@ -353,10 +472,15 @@ pub fn gemv_groups(rows: u32, threads: u32, at_once: u32, max_x: u32) -> (u32, u
 }
 
 /// The workgroups of a matrix-times-batch product: x = groups of tokens, y = 64 threads of
-/// `variant.1` rows each.
-pub fn gemm_groups(tokens: u32, rows: u32, variant: (u32, u32)) -> (u32, u32, u32) {
-    let rows_per_group = if uses_blocks(variant) { variant.1 } else { 64 * variant.1 };
-    (tokens.div_ceil(variant.0).max(1), rows.div_ceil(rows_per_group).max(1), 1)
+/// `variant.rows` rows each, or a tile of that many rows.
+pub fn gemm_groups(tokens: u32, rows: u32, variant: Variant) -> (u32, u32, u32) {
+    let rows_per_group = if variant.kind == Kind::Blocks { variant.rows } else { 64 * variant.rows };
+    (tokens.div_ceil(variant.tokens).max(1), rows.div_ceil(rows_per_group).max(1), 1)
+}
+
+/// The workgroups of quantize.comp for `tokens` vectors of `k` values.
+pub fn quantize_groups(k: u32, tokens: u32) -> (u32, u32, u32) {
+    ((k / 32).div_ceil(64).max(1), tokens.max(1), 1)
 }
 
 /// The numbers of dispatches a matrix with long rows may be multiplied in by gemm.comp.
@@ -388,9 +512,9 @@ struct MatRef {
     threads: u32,
     /// Rows one invocation of gemv.comp multiplies at once.
     at_once: u32,
-    /// The variant of gemm.comp for this matrix: (tokens, rows) per invocation.
-    variant: (u32, u32),
-    /// Dispatches gemm.comp multiplies this matrix in, each taking a part of every row.
+    /// The batch kernel for this matrix.
+    variant: Variant,
+    /// Dispatches the batch kernel multiplies this matrix in, each taking a part of every row.
     pieces: u32,
     ty: TensorType,
 }
@@ -406,12 +530,12 @@ pub struct TunedBatchShape {
     pub format: TensorType,
     pub rows: u32,
     pub cols: u32,
-    /// The chosen variant: (tokens, rows) per invocation, or of a tile of matrix blocks.
-    pub variant: (u32, u32),
+    /// The chosen variant.
+    pub variant: Variant,
     /// Dispatches the rows are split over, each taking a part of every row.
     pub pieces: u32,
     /// Every variant tried, in one dispatch, and its milliseconds per product of a full batch.
-    pub tried: Vec<((u32, u32), f64)>,
+    pub tried: Vec<(Variant, f64)>,
     /// Every number of dispatches tried with the variant the search settled on.
     pub tried_pieces: Vec<(u32, f64)>,
 }
@@ -435,11 +559,76 @@ pub struct LayerTrial {
     pub other: &'static str,
 }
 
-/// Of two variants of gemm.comp and their times, the one that takes fewer values per
-/// invocation, unless the other is clearly faster.
-fn prefer(a: ((u32, u32), f64), b: ((u32, u32), f64)) -> ((u32, u32), f64) {
-    let (small, large) = if a.0.0 * a.0.1 <= b.0.0 * b.0.1 { (a, b) } else { (b, a) };
+/// Of two variants of gemm.comp (or of gemm_int8.comp) and their times, the one that takes
+/// fewer values per invocation, unless the other is clearly faster.
+fn prefer(a: (Variant, f64), b: (Variant, f64)) -> (Variant, f64) {
+    let (small, large) = if a.0.tokens * a.0.rows <= b.0.tokens * b.0.rows { (a, b) } else { (b, a) };
     if large.1 < small.1 * GEMM_CLEARLY_FASTER { large } else { small }
+}
+
+/// Times a variant of a batch kernel for one matrix shape (milliseconds per product).
+type Timer<'a> = dyn FnMut(Variant) -> Res<f64> + 'a;
+
+/// The search of `GpuEngine::tune_gemm` through the sizes of gemm.comp or gemm_int8.comp: the
+/// number of tokens with one row per invocation (4 only when 8 were not slower than 16), then
+/// two rows with that many tokens and with twice as many, then four rows if two were better.
+fn search_sizes(kind: Kind, timed: &mut Timer) -> Res<(Variant, f64)> {
+    let v = |tokens, rows| Variant { kind, tokens, rows };
+    let (ms16, ms8, ms32) = (timed(v(16, 1))?, timed(v(8, 1))?, timed(v(32, 1))?);
+    let mut best = prefer(prefer((v(8, 1), ms8), (v(16, 1), ms16)), (v(32, 1), ms32));
+    if ms8 <= ms16 {
+        best = prefer(best, (v(4, 1), timed(v(4, 1))?));
+    }
+    for rows in [2, 4] {
+        let tokens = best.0.tokens;
+        let mut improved = false;
+        for variant in [v(tokens, rows), v(tokens * 2, rows)].into_iter().filter(|v| v.known()) {
+            let chosen = prefer(best, (variant, timed(variant)?));
+            improved |= chosen.0 != best.0;
+            best = chosen;
+        }
+        if !improved {
+            break;
+        }
+    }
+    Ok(best)
+}
+
+/// The quick form's choice of a kind: the fastest of the first guess, the modest variant and,
+/// for the 8-bit kernel, `INT8_QUICK_ALSO`; on a tie the one tried first.
+fn quick_size(kind: Kind, timed: &mut Timer) -> Res<(Variant, f64)> {
+    let mut sizes = vec![GEMM_GUESS.as_kind(kind), GEMM_MODEST.as_kind(kind)];
+    if kind == Kind::Int8 {
+        sizes.push(INT8_QUICK_ALSO);
+    }
+    let mut fastest: Option<(Variant, f64)> = None;
+    for variant in sizes {
+        let ms = timed(variant)?;
+        if fastest.is_none_or(|f| ms < f.1) {
+            fastest = Some((variant, ms));
+        }
+    }
+    Ok(fastest.expect("there is a size to try"))
+}
+
+/// Of some tiles of matrix blocks, the first, unless a later one is clearly faster.
+fn fastest_tile(tiles: &[Variant], timed: &mut Timer) -> Res<Option<(Variant, f64)>> {
+    let mut fastest: Option<(Variant, f64)> = None;
+    for variant in tiles.iter().copied() {
+        let ms = timed(variant)?;
+        if fastest.is_none_or(|f| ms < f.1 * TILE_CLEARLY_FASTER) {
+            fastest = Some((variant, ms));
+        }
+    }
+    Ok(fastest)
+}
+
+/// Of the two kernels that round, matrix blocks unless the 8-bit kernel is clearly faster.
+fn rounding_choice(tiles: Option<(Variant, f64)>, int8: Option<(Variant, f64)>) -> Option<(Variant, f64)> {
+    match (tiles, int8) {
+        (Some(tiles), Some(int8)) => Some(if int8.1 < tiles.1 * INT8_CLEARLY_FASTER { int8 } else { tiles }),
+        (tiles, int8) => tiles.or(int8),
+    }
 }
 
 /// One matrix shape of the model and the way of multiplying it measured to be fastest.
@@ -500,6 +689,11 @@ struct StateMap {
     bup: u32,
     /// Attention scores of `attn_tokens` tokens: one row per token and head.
     bscores: u32,
+    /// One input of a batch's products as quantize.comp writes it for gemm_int8.comp, room for
+    /// the widest: the bytes (in words) and the scales and sums. Empty when the 8-bit kernel
+    /// is not used on this device.
+    bqx: u32,
+    bqd: u32,
     len: u32,
 }
 
@@ -508,6 +702,7 @@ struct StateMap {
 pub enum Stage {
     Embed,
     Norm,
+    Quantize,
     AttnProject,
     Rope,
     Scores,
@@ -522,9 +717,10 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 13] = [
+    pub const ALL: [Stage; 14] = [
         Stage::Embed,
         Stage::Norm,
+        Stage::Quantize,
         Stage::AttnProject,
         Stage::Rope,
         Stage::Scores,
@@ -542,6 +738,7 @@ impl Stage {
         match self {
             Stage::Embed => "embedding lookup",
             Stage::Norm => "normalisation",
+            Stage::Quantize => "inputs rounded to 8 bits",
             Stage::AttnProject => "attention: query/key/value matrices",
             Stage::Rope => "attention: rotary positions",
             Stage::Scores => "attention: scores",
@@ -681,15 +878,17 @@ pub struct GpuEngine {
     /// for the matrices change.
     recorded: [Option<(usize, Recorded)>; 2],
     /// Format, variant, pipeline.
-    p_gemm: Vec<(TensorType, (u32, u32), usize)>,
+    p_gemm: Vec<(TensorType, Variant, usize)>,
     /// Variant, pipeline: gemm.comp with the key/value cache as its matrix (attention scores).
-    p_heads: Vec<((u32, u32), usize)>,
+    p_heads: Vec<(Variant, usize)>,
     p_softmax: usize,
     p_mix_batch: usize,
+    /// quantize.comp, where the 8-bit kernel may be used.
+    p_quantize: Option<usize>,
     /// The most tokens of a prompt that go through the layers together (0: one by one).
     batch: usize,
     /// The batch kernel variant forced on every matrix, when the caller chose one.
-    gemm_forced: Option<(u32, u32)>,
+    gemm_forced: Option<Variant>,
     /// Tokens of a batch whose attention scores fit in the state at once.
     attn_tokens: usize,
     /// Milliseconds per token the last batch took, to decide how the next one is submitted.
@@ -723,15 +922,17 @@ impl GpuEngine {
         if info.max_push_constant_bytes < 64 {
             return Err(format!("{} allows too few push constant bytes", info.name));
         }
-        let known = |v: &(u32, u32)| GEMM_VARIANTS.contains(v) || BLOCK_VARIANTS.contains(v);
-        if let Some((tokens, rows)) = opts.gemm_variant.filter(|v| !known(v)) {
-            return Err(format!("there is no batch kernel for {tokens} tokens and {rows} rows"));
+        if let Some(v) = opts.gemm_variant.filter(|v| !v.known()) {
+            return Err(format!("there is no batch kernel {}", v.name()));
         }
-        if let Some((tokens, rows)) = opts.gemm_variant.filter(|v| !variant_fits(*v, info)) {
-            return Err(format!("{} cannot run the matrix-block kernel of {tokens} tokens by {rows} rows", info.name));
+        if let Some(v) = opts.gemm_variant.filter(|v| !variant_fits(*v, info)) {
+            return Err(match v.kind {
+                Kind::Int8 => format!("{} has no hardware 8-bit dot product for the kernel {}", info.name, v.name()),
+                _ => format!("{} cannot run the matrix-block kernel {}", info.name, v.name()),
+            });
         }
-        if let (true, Some(_)) = (opts.exact, opts.gemm_variant.filter(|v| uses_blocks(*v))) {
-            return Err("an exact run cannot use a matrix-block kernel".into());
+        if let (true, Some(_)) = (opts.exact, opts.gemm_variant.filter(|v| v.kind != Kind::Float)) {
+            return Err("an exact run multiplies in 32-bit floats only: no matrix blocks and no 8-bit kernel".into());
         }
         let (e, ff, kv) = (cfg.n_embd, cfg.n_ff, cfg.kv_dim());
         // The batch shaders read four values at a time, so every vector length must be a
@@ -741,6 +942,17 @@ impl GpuEngine {
         if batch > 0 && (cfg.head_dim % 4 != 0 || e % 4 != 0 || ff % 4 != 0) {
             eprintln!("batch: this model's vector sizes are not multiples of 4, the prompt goes one token at a time");
             batch = 0;
+        }
+        // the 8-bit kernel: where the card has the dot product in hardware, the caller did not
+        // ask for exact arithmetic or another kernel, and the inputs split into 32-value pieces
+        let int8 = batch > 0
+            && !opts.exact
+            && int8_ready(info)
+            && opts.gemm_variant.is_none_or(|v| v.kind == Kind::Int8)
+            && e % 32 == 0
+            && ff % 32 == 0;
+        if let (true, false, Some(v)) = (batch > 0, int8, opts.gemm_variant.filter(|v| v.kind == Kind::Int8)) {
+            return Err(format!("the kernel {} needs vectors of a multiple of 32 values, this model's are not", v.name()));
         }
         let score_row = n_ctx.div_ceil(4) * 4;
         // whole groups of the batch kernel's tokens where that many fit, so that a group of
@@ -837,6 +1049,9 @@ impl GpuEngine {
             bgate: region(batch * ff),
             bup: region(batch * ff),
             bscores: region(attn_tokens * cfg.n_head * score_row),
+            // a word of bytes for every 4 values, a scale and a sum for every 32
+            bqx: region(if int8 { batch * e.max(ff) / 4 } else { 0 }),
+            bqd: region(if int8 { batch * e.max(ff) / 16 } else { 0 }),
             len: 0,
         };
         if next > u32::MAX as u64 || next * 4 > info.max_buffer_bytes {
@@ -908,6 +1123,7 @@ impl GpuEngine {
             p_heads: Vec::new(),
             p_softmax: 0,
             p_mix_batch: 0,
+            p_quantize: None,
             batch,
             gemm_forced: opts.gemm_variant,
             attn_tokens,
@@ -990,19 +1206,31 @@ impl GpuEngine {
             }
             formats.sort();
             formats.dedup();
+            if int8 && formats.iter().any(|ty| int8_format(*ty)) {
+                engine.p_quantize = Some(engine.add_pipeline(quantize_shader(), 6)?);
+            }
             for ty in formats {
                 // a forced variant still needs its smaller relatives for short batches
-                let wanted = |v: &(u32, u32)| opts.gemm_variant.is_none_or(|only| v.0 <= only.0 && v.1 <= only.1);
-                let blocks = BLOCK_VARIANTS.into_iter().filter(|v| !opts.exact && variant_fits(*v, info));
-                for variant in GEMM_VARIANTS.into_iter().chain(blocks).filter(wanted) {
+                let forced = opts.gemm_variant.map(|v| v.for_format(ty));
+                let wanted = |v: &Variant| {
+                    forced.is_none_or(|only| v.kind == only.kind && v.tokens <= only.tokens && v.rows <= only.rows)
+                };
+                let floats = GEMM_VARIANTS.map(|(t, r)| Variant::float(t, r));
+                let blocks = BLOCK_VARIANTS.map(|(t, r)| Variant::blocks(t, r));
+                let blocks = blocks.into_iter().filter(|v| !opts.exact && variant_fits(*v, info));
+                let with_int8 = engine.p_quantize.is_some() && int8_format(ty);
+                let int8s = GEMM_VARIANTS.map(|(t, r)| Variant::int8(t, r));
+                let int8s = int8s.into_iter().filter(|_| with_int8);
+                let variants: Vec<Variant> = floats.into_iter().chain(blocks).chain(int8s).filter(wanted).collect();
+                for variant in variants {
                     let spirv = gemm_shader(ty, variant)
-                        .ok_or_else(|| format!("no batch shader for the weight format {}", ty.name()))?;
-                    let index = engine.add_pipeline_with(spirv, 12, false, gemm_subgroup(variant))?;
+                        .ok_or_else(|| format!("no batch shader {} for the weight format {}", variant.name(), ty.name()))?;
+                    let index = engine.add_pipeline_with(spirv, gemm_push_values(variant), false, gemm_subgroup(variant))?;
                     engine.p_gemm.push((ty, variant, index));
                 }
             }
             if let Some(variant) = opts.gemm_variant {
-                engine.for_each_layer_matrix(|mat| mat.variant = variant);
+                engine.for_each_layer_matrix(|mat| mat.variant = variant.for_format(mat.ty));
             }
         }
         Ok(engine)
@@ -1233,9 +1461,9 @@ impl GpuEngine {
         Ok(tuned)
     }
 
-    /// Chooses, for every distinct matrix shape of the layers, which variant of gemm.comp
-    /// multiplies a full batch on this card and in how many dispatches, and uses that from now
-    /// on. Where the balance lies depends on the shape, the batch and the card.
+    /// Chooses, for every distinct matrix shape of the layers, which batch kernel multiplies a
+    /// full batch on this card and in how many dispatches, and uses that from now on. Where the
+    /// balance lies depends on the shape, the batch and the card.
     ///
     /// The quick form only times the first guess against a modest variant, so that a card the
     /// guess is too large for does not run it. The thorough form searches, though not every
@@ -1245,7 +1473,11 @@ impl GpuEngine {
     ///
     /// Where the card has matrix blocks and the caller did not ask for exact arithmetic, the
     /// kernels of gemm_blocks.comp are timed too, two of them in the quick form and all in the
-    /// thorough one, and the fastest replaces the exact choice when it is clearly faster.
+    /// thorough one; where it has the 8-bit dot product, gemm_int8.comp's, the same two sizes
+    /// as gemm.comp's and `INT8_QUICK_ALSO` in the quick form and the same search as
+    /// gemm.comp's in the thorough one. The faster of
+    /// the two kinds that round (matrix blocks unless the 8-bit kernel is clearly faster)
+    /// replaces the exact choice when it is clearly faster.
     ///
     /// A product timed alone is not the whole truth: on a GeForce RTX 5080 the variants of 16
     /// and of 32 tokens came out level that way for the largest matrices, and a batch with the
@@ -1280,7 +1512,7 @@ impl GpuEngine {
         let empty_ms = empty[25];
 
         // one choice for a shape: the variant, the dispatches and the milliseconds of a product
-        type Choice = ((u32, u32), u32, f64);
+        type Choice = (Variant, u32, f64);
         let mut tuned = Vec::with_capacity(shapes.len());
         let mut choices: Vec<(Choice, Choice)> = Vec::with_capacity(shapes.len()); // (chosen, what it is tried against)
         for group in shapes {
@@ -1291,8 +1523,9 @@ impl GpuEngine {
             if (shape.cols != ff && shape.cols != e) || (shape.rows != ff && shape.rows > e) {
                 continue; // no scratch space of this shape: the first guess stays
             }
-            // milliseconds per product of a full batch: `rounds` passes over `mats`
-            let time = |variant: (u32, u32), pieces: u32, mats: &[MatRef], rounds: u32| -> Res<f64> {
+            // milliseconds per product of a full batch: `rounds` passes over `mats`; the 8-bit
+            // kernel reads whatever lies in the space for its inputs, which takes as long
+            let time = |variant: Variant, pieces: u32, mats: &[MatRef], rounds: u32| -> Res<f64> {
                 let pipeline = self.gemm_pipeline(shape.ty, variant);
                 let groups = gemm_groups(n, shape.rows, variant);
                 let elapsed = self.dev.record(|r| {
@@ -1301,9 +1534,7 @@ impl GpuEngine {
                             for piece in 0..pieces {
                                 let (first, count) = gemm_piece(mat.blocks, pieces, piece);
                                 let flags = if piece > 0 { ADD_TO_DST } else { 0 };
-                                let push = words(&[
-                                    mat.word, x, x_stride, dst, dst_stride, 0, mat.rows, mat.blocks, flags, n, first, count,
-                                ]);
+                                let push = self.gemm_push(variant, mat, x, x_stride, dst, dst_stride, 0, flags, n, first, count);
                                 r.dispatch(&self.pipelines[pipeline], mat.segment as usize, &push, groups);
                                 r.barrier();
                             }
@@ -1312,7 +1543,7 @@ impl GpuEngine {
                 })?;
                 Ok((elapsed.as_secs_f64() * 1e3 - empty_ms).max(0.0) / (rounds as f64 * mats.len() as f64))
             };
-            let measure = |variant: (u32, u32), pieces: u32| -> Res<f64> {
+            let measure = |variant: Variant, pieces: u32| -> Res<f64> {
                 let first = time(variant, pieces, &group[..1], 1)?;
                 if first >= 30.0 {
                     return Ok(first);
@@ -1322,9 +1553,9 @@ impl GpuEngine {
                 let rounds = ((2.0 / pass_ms.max(1e-3)).ceil() as u32).clamp(1, 16);
                 Ok(time(variant, pieces, &group, rounds)?.min(time(variant, pieces, &group, rounds)?))
             };
-            let mut tried: Vec<((u32, u32), f64)> = Vec::with_capacity(8);
+            let mut tried: Vec<(Variant, f64)> = Vec::with_capacity(16);
             // the time of a variant in one dispatch, measured once
-            let mut timed = |variant: (u32, u32)| -> Res<f64> {
+            let mut timed = |variant: Variant| -> Res<f64> {
                 if let Some(known) = tried.iter().find(|t| t.0 == variant) {
                     return Ok(known.1);
                 }
@@ -1332,72 +1563,58 @@ impl GpuEngine {
                 tried.push((variant, ms));
                 Ok(ms)
             };
-            let (mut best, mut pieces, mut tried_pieces) = ((GEMM_GUESS, 0.0), 1, Vec::new());
-            if thorough {
-                // tokens with one row; 4 tokens only when 8 were not slower than 16
-                let (ms16, ms8, ms32) = (timed((16, 1))?, timed((8, 1))?, timed((32, 1))?);
-                best = prefer(prefer(((8, 1), ms8), ((16, 1), ms16)), ((32, 1), ms32));
-                if ms8 <= ms16 {
-                    best = prefer(best, ((4, 1), timed((4, 1))?));
-                }
-                // more rows, with that many tokens and with twice as many
-                for rows in [2, 4] {
-                    let tokens = best.0.0;
-                    let mut improved = false;
-                    for variant in [(tokens, rows), (tokens * 2, rows)].into_iter().filter(|v| GEMM_VARIANTS.contains(v)) {
-                        let chosen = prefer(best, (variant, timed(variant)?));
-                        improved |= chosen.0 != best.0;
-                        best = chosen;
-                    }
-                    if !improved {
-                        break;
-                    }
-                }
-                // the same product in more dispatches, each over a part of every row
-                tried_pieces.push((1, best.1));
-                let mut fastest = best.1;
+            let has = |variant: Variant| self.p_gemm.iter().any(|(t, v, _)| (*t, *v) == (shape.ty, variant));
+            // the exact kernel: searched, then the same product in more dispatches, each over a
+            // part of every row; and the quick form's choice
+            let mut tried_pieces = Vec::new();
+            let searched = if thorough {
+                let (best, mut ms) = search_sizes(Kind::Float, &mut timed)?;
+                let mut pieces = 1;
+                tried_pieces.push((1, ms));
+                let mut fastest = ms;
                 for candidate in GEMM_PIECE_CHOICES.into_iter().skip(1) {
                     if shape.cols / candidate < GEMM_PIECE_VALUES || candidate > shape.blocks {
                         break;
                     }
-                    let ms = measure(best.0, candidate)?;
-                    tried_pieces.push((candidate, ms));
-                    if ms < best.1 * GEMM_CLEARLY_FASTER {
-                        (pieces, best.1) = (candidate, ms);
+                    let candidate_ms = measure(best, candidate)?;
+                    tried_pieces.push((candidate, candidate_ms));
+                    if candidate_ms < ms * GEMM_CLEARLY_FASTER {
+                        (pieces, ms) = (candidate, candidate_ms);
                     }
-                    if ms > fastest * 1.03 {
+                    if candidate_ms > fastest * 1.03 {
                         break;
                     }
-                    fastest = fastest.min(ms);
+                    fastest = fastest.min(candidate_ms);
                 }
-            }
-            let (guess_ms, modest_ms) = (timed(GEMM_GUESS)?, timed(GEMM_MODEST)?);
-            let quick = if modest_ms < guess_ms { (GEMM_MODEST, 1, modest_ms) } else { (GEMM_GUESS, 1, guess_ms) };
-            let searched = if thorough { (best.0, pieces, best.1) } else { quick };
-            // the matrix-block kernels, where the card has them and they are allowed: of the
-            // candidates the first, unless a later one is clearly faster
-            let mut fastest_block = |candidates: &[(u32, u32)]| -> Res<Option<Choice>> {
-                let mut fastest: Option<Choice> = None;
-                for variant in candidates.iter().copied() {
-                    if self.p_gemm.iter().any(|(t, v, _)| (*t, *v) == (shape.ty, variant)) {
-                        let ms = timed(variant)?;
-                        if fastest.is_none_or(|f| ms < f.2 * TILE_CLEARLY_FASTER) {
-                            fastest = Some((variant, 1, ms));
-                        }
-                    }
-                }
-                Ok(fastest)
+                Some((best, pieces, ms))
+            } else {
+                None
             };
-            let or_blocks = |exact: Choice, blocks: Option<Choice>| match blocks {
-                Some(blocks) if blocks.2 < exact.2 * BLOCKS_CLEARLY_FASTER => blocks,
+            let quick = quick_size(Kind::Float, &mut timed)?;
+            let quick: Choice = (quick.0, 1, quick.1);
+            let searched = searched.unwrap_or(quick);
+            // the kernels that round, where the card has them and they are allowed: tiles of
+            // matrix blocks, two in the quick form and all in the thorough one; and the 8-bit
+            // kernel, its quick choice or its search
+            let quick_tiles: Vec<Variant> = BLOCK_QUICK.into_iter().filter(|v| has(*v)).collect();
+            let tiles: Vec<Variant> = BLOCK_VARIANTS.map(|(t, r)| Variant::blocks(t, r)).into_iter().filter(|v| has(*v)).collect();
+            let int8 = has(GEMM_GUESS.as_kind(Kind::Int8));
+            let or_rounding = |exact: Choice, rounding: Option<(Variant, f64)>| match rounding {
+                Some((variant, ms)) if ms < exact.2 * ROUNDING_CLEARLY_FASTER => (variant, 1, ms),
                 _ => exact,
             };
-            let quick = or_blocks(quick, fastest_block(&BLOCK_QUICK)?);
-            let chosen = if thorough { or_blocks(searched, fastest_block(&BLOCK_VARIANTS)?) } else { quick };
+            let quick_int8 = if int8 { Some(quick_size(Kind::Int8, &mut timed)?) } else { None };
+            let quick = or_rounding(quick, rounding_choice(fastest_tile(&quick_tiles, &mut timed)?, quick_int8));
+            let chosen = if thorough {
+                let int8 = if int8 { Some(search_sizes(Kind::Int8, &mut timed)?) } else { None };
+                or_rounding(searched, rounding_choice(fastest_tile(&tiles, &mut timed)?, int8))
+            } else {
+                quick
+            };
             // what the choice is tried against on whole layers: the quick choice for the
             // thorough form; for the quick form, the largest tile wherever tiles won
-            let other = match (thorough, fastest_block(&BLOCK_QUICK[..1])?) {
-                (false, Some(largest)) if uses_blocks(quick.0) => largest,
+            let other = match (thorough, fastest_tile(&quick_tiles[..quick_tiles.len().min(1)], &mut timed)?) {
+                (false, Some(largest)) if quick.0.kind == Kind::Blocks => (largest.0, 1, largest.1),
                 _ => quick,
             };
             choices.push((chosen, other));
@@ -1474,8 +1691,52 @@ impl GpuEngine {
         self.p_gemv.iter().find(|(t, r, p, _)| (*t, *r, *p) == (ty, at_once, pair)).expect("a pipeline exists for every format").3
     }
 
-    fn gemm_pipeline(&self, ty: TensorType, variant: (u32, u32)) -> usize {
+    fn gemm_pipeline(&self, ty: TensorType, variant: Variant) -> usize {
         self.p_gemm.iter().find(|(t, v, _)| (*t, *v) == (ty, variant)).expect("a pipeline exists for every format and variant").2
+    }
+
+    /// The push constants of one dispatch of a batch kernel: the part `first`, `count` of every
+    /// row of `mat`, for `n` tokens whose inputs start at `x`, `x_stride` apart. gemm_int8.comp
+    /// reads the inputs where quantize.comp left them and is given their length instead.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_push(
+        &self,
+        variant: Variant,
+        mat: &MatRef,
+        x: u32,
+        x_stride: u32,
+        dst: u32,
+        dst_stride: u32,
+        bias: u32,
+        flags: u32,
+        n: u32,
+        first: u32,
+        count: u32,
+    ) -> Vec<u8> {
+        let (rows, blocks) = (mat.rows, mat.blocks);
+        match variant.kind {
+            Kind::Int8 => words(&[
+                mat.word, self.map.bqx, self.map.bqd, mat.cols, dst, dst_stride, bias, rows, blocks, flags, n, first, count,
+            ]),
+            Kind::Float | Kind::Blocks => {
+                words(&[mat.word, x, x_stride, dst, dst_stride, bias, rows, blocks, flags, n, first, count])
+            }
+        }
+    }
+
+    /// The batch kernel a matrix is multiplied with for `n` tokens.
+    fn batch_variant(&self, mat: &MatRef, n: u32) -> Variant {
+        // a forced variant is the same for every batch, but for the size of its token groups
+        let full = if self.gemm_forced.is_some() { n } else { self.batch as u32 };
+        gemm_variant_for(mat.variant, n, full)
+    }
+
+    /// The 8-bit copy of `n` input vectors of `k` values, `x_stride` apart from `x`, that
+    /// gemm_int8.comp reads.
+    fn quantize_op(&self, x: u32, x_stride: u32, k: u32, n: u32) -> Op {
+        let pipeline = self.p_quantize.expect("the 8-bit kernel is only chosen where quantize.comp exists");
+        let push = words(&[x, x_stride, self.map.bqx, self.map.bqd, k, n]);
+        Op { pipeline, set: 0, push, groups: quantize_groups(k, n) }
     }
 
     fn keys(&self, layer: usize) -> u32 {
@@ -1704,11 +1965,8 @@ impl GpuEngine {
         // The dispatches of one matrix-times-batch product, to run one after another: each takes
         // a part of every row and all but the first add to what is already there.
         let gemm = |mat: MatRef, x: u32, x_stride: u32, dst: u32, dst_stride: u32, bias: Option<u32>, flags: u32| {
-            let (tokens, rows) = match self.gemm_forced {
-                Some(variant) => gemm_variant_for(variant, n, n),
-                None => gemm_variant_for(mat.variant, n, self.batch as u32),
-            };
-            let pipeline = self.gemm_pipeline(mat.ty, (tokens, rows));
+            let variant = self.batch_variant(&mat, n);
+            let pipeline = self.gemm_pipeline(mat.ty, variant);
             let mut ops = Vec::with_capacity(mat.pieces as usize);
             for piece in 0..mat.pieces {
                 let (first, count) = gemm_piece(mat.blocks, mat.pieces, piece);
@@ -1717,15 +1975,21 @@ impl GpuEngine {
                 } else {
                     (0, (flags & DST_IS_CACHE) | ADD_TO_DST)
                 };
-                let push =
-                    words(&[mat.word, x, x_stride, dst, dst_stride, bias, mat.rows, mat.blocks, flags, n, first, count]);
-                ops.push(Op { pipeline, set: mat.segment as usize, push, groups: gemm_groups(n, mat.rows, (tokens, rows)) });
+                let push = self.gemm_push(variant, &mat, x, x_stride, dst, dst_stride, bias, flags, n, first, count);
+                ops.push(Op { pipeline, set: mat.segment as usize, push, groups: gemm_groups(n, mat.rows, variant) });
             }
             ops
         };
+        // The 8-bit copy of the inputs at x, when one of the matrices they go into takes it: a
+        // dispatch of its own before the products. One copy at a time lives in the state, so
+        // it is made again for every set of products that share an input.
+        let quantize = |mats: &[MatRef], x: u32, x_stride: u32| -> Option<Op> {
+            let wanted = mats.iter().any(|mat| self.batch_variant(mat, n).kind == Kind::Int8);
+            wanted.then(|| self.quantize_op(x, x_stride, x_stride, n))
+        };
         let simple = |pipeline: usize, push: Vec<u8>, groups: (u32, u32, u32)| Op { pipeline, set: 0, push, groups };
 
-        let mut work: Vec<Group> = Vec::with_capacity(3 + 12 * self.layers.len());
+        let mut work: Vec<Group> = Vec::with_capacity(3 + 16 * self.layers.len());
         let mut add = |stage: Stage, ops: Vec<Op>| work.push(Group { stage, ops, cut: stage == Stage::Norm });
         // Products that do not depend on each other: their first dispatches form one group,
         // their second dispatches the next, and so on.
@@ -1756,6 +2020,9 @@ impl GpuEngine {
             if il + 1 == self.layers.len() {
                 // the last layer: keys and values for every token, the rest for the last token only
                 add(Stage::Norm, vec![self.norm_op(m.bx, m.bh, layer.attn_norm, n)]);
+                if let Some(op) = quantize(&[layer.wk, layer.wv], m.bh, e) {
+                    add(Stage::Quantize, vec![op]);
+                }
                 let products = vec![
                     gemm(layer.wk, m.bh, e, keys_here, kv, layer.bk, DST_IS_CACHE),
                     gemm(layer.wv, m.bh, e, values_here, kv, layer.bv, DST_IS_CACHE),
@@ -1774,6 +2041,9 @@ impl GpuEngine {
 
             // attention: queries, and the batch's keys and values straight into the cache
             add(Stage::Norm, vec![self.norm_op(m.bx, m.bh, layer.attn_norm, n)]);
+            if let Some(op) = quantize(&[layer.wq, layer.wk, layer.wv], m.bh, e) {
+                add(Stage::Quantize, vec![op]);
+            }
             let products = vec![
                 gemm(layer.wq, m.bh, e, m.bq, e, layer.bq, 0),
                 gemm(layer.wk, m.bh, e, keys_here, kv, layer.bk, DST_IS_CACHE),
@@ -1801,6 +2071,7 @@ impl GpuEngine {
                 // the scores are a product of the stored keys (one row per position, of which a
                 // head takes head_dim values) with the queries; workgroup z is the query head
                 let variant = gemm_variant_for(HEADS_VARIANTS[HEADS_VARIANTS.len() - 1], count, self.batch as u32);
+                debug_assert_eq!(variant.kind, Kind::Float);
                 let pipeline = self.p_heads.iter().find(|(v, _)| *v == variant).expect("a pipeline exists for every variant").1;
                 let positions = at + count;
                 let push = words(&[
@@ -1830,12 +2101,18 @@ impl GpuEngine {
                 add(Stage::Mix, vec![simple(self.p_mix_batch, push, ((e / 4).div_ceil(64), count, 1))]);
                 first += count;
             }
+            if let Some(op) = quantize(&[layer.wo], m.bmixed, e) {
+                add(Stage::Quantize, vec![op]);
+            }
             for ops in in_rounds(vec![gemm(layer.wo, m.bmixed, e, m.bx, e, layer.bo, ADD_TO_DST)]) {
                 add(Stage::AttnOut, ops);
             }
 
             // feed-forward
             add(Stage::Norm, vec![self.norm_op(m.bx, m.bh, layer.ffn_norm, n)]);
+            if let Some(op) = quantize(&[layer.w_gate, layer.w_up], m.bh, e) {
+                add(Stage::Quantize, vec![op]);
+            }
             let products =
                 vec![gemm(layer.w_gate, m.bh, e, m.bgate, ff, None, 0), gemm(layer.w_up, m.bh, e, m.bup, ff, None, 0)];
             for ops in in_rounds(products) {
@@ -1851,6 +2128,9 @@ impl GpuEngine {
                 done += len;
             }
             add(Stage::Activation, activation);
+            if let Some(op) = quantize(&[layer.w_down], m.bgate, ff) {
+                add(Stage::Quantize, vec![op]);
+            }
             for ops in in_rounds(vec![gemm(layer.w_down, m.bgate, ff, m.bx, e, None, ADD_TO_DST)]) {
                 add(Stage::FfnOut, ops);
             }
@@ -2019,5 +2299,41 @@ impl Drop for GpuEngine {
         for buffer in self.buffers.drain(..) {
             self.dev.free(buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variant_names_read_back() {
+        for (tokens, rows) in GEMM_VARIANTS {
+            for variant in [Variant::float(tokens, rows), Variant::int8(tokens, rows)] {
+                assert_eq!(Variant::parse(&variant.name()), Some(variant));
+            }
+        }
+        for (tokens, rows) in BLOCK_VARIANTS {
+            assert_eq!(Variant::parse(&format!("{tokens}x{rows}")), Some(Variant::blocks(tokens, rows)));
+        }
+        assert_eq!(Variant::parse("64x128i8"), None);
+        assert_eq!(Variant::parse("16x"), None);
+        assert!(!Variant::int8(32, 4).known());
+    }
+
+    #[test]
+    fn the_8_bit_kernel_falls_back_for_unquantized_formats() {
+        let v = Variant::int8(16, 2);
+        assert_eq!(v.for_format(TensorType::Q4K), v);
+        assert_eq!(v.for_format(TensorType::F16), Variant::float(16, 2));
+        assert_eq!(Variant::blocks(64, 128).for_format(TensorType::F32), Variant::blocks(64, 128));
+    }
+
+    #[test]
+    fn small_batches_take_smaller_groups_of_the_same_kind() {
+        let tuned = Variant::int8(32, 2);
+        assert_eq!(gemm_variant_for(tuned, 256, 256), tuned);
+        assert_eq!(gemm_variant_for(tuned, 3, 256), Variant::int8(4, 2));
+        assert_eq!(gemm_variant_for(Variant::blocks(64, 128), 20, 256), Variant::blocks(32, 128));
     }
 }

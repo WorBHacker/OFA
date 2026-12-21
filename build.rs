@@ -22,6 +22,7 @@ const SHADERS: &[(&str, &str, &[&str])] = &[
     ("attn_softmax.comp", "attn_softmax", &[]),
     ("attn_mix_batch.comp", "attn_mix_batch", &[]),
     ("silu_mul.comp", "silu_mul", &[]),
+    ("quantize.comp", "quantize", &[]),
 ];
 
 /// The weight formats the model engine reads: (name in file names, define for formats.glsl).
@@ -38,9 +39,12 @@ const FORMATS: &[(&str, &str)] = &[
 /// Variants of gemv.comp: rows one invocation multiplies at once. Must match GEMV_ROWS in src/engine.rs.
 const GEMV_ROWS: &[u32] = &[1, 2, 4];
 
-/// Variants of gemm.comp: (tokens, rows) one invocation multiplies at once.
-/// Must match GEMM_VARIANTS in src/engine.rs.
+/// Variants of gemm.comp: (tokens, rows) one invocation multiplies at once; gemm_int8.comp has
+/// the same. Must match GEMM_VARIANTS in src/engine.rs.
 const GEMM_VARIANTS: &[(u32, u32)] = &[(4, 1), (8, 1), (16, 1), (32, 1), (4, 2), (8, 2), (16, 2), (32, 2), (8, 4), (16, 4)];
+
+/// The weight formats gemm_int8.comp reads: the quantized ones, whose values are small integers.
+const INT8_FORMATS: &[&str] = &["q4_0", "q5_0", "q8_0", "q4_k", "q6_k"];
 
 /// Variants of gemm_blocks.comp: (tokens per tile, rows per tile, threads, rows per subgroup,
 /// tokens per subgroup). Must match BLOCK_VARIANTS and block_shape in src/engine.rs.
@@ -114,6 +118,13 @@ fn main() {
                 format!("gemm_{format}_t{tokens}_r{rows}"),
                 vec![define.to_string(), format!("TQ={}", tokens / 4), format!("RB={rows}")],
             ));
+            if INT8_FORMATS.contains(format) {
+                jobs.push((
+                    "gemm_int8.comp".into(),
+                    format!("gemi_{format}_t{tokens}_r{rows}"),
+                    vec![define.to_string(), format!("T={tokens}"), format!("RB={rows}")],
+                ));
+            }
         }
         for (bn, bm, threads, wm, wn) in BLOCK_VARIANTS {
             assert_eq!(threads / 32, (bm / wm) * (bn / wn), "a tile's subgroups must cover it exactly");
