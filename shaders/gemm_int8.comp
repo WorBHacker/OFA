@@ -3,10 +3,10 @@
 #extension GL_EXT_integer_dot_product : require
 // One linear layer for a batch of tokens on the card's 8-bit dot product: Y = X * W^T (+ bias).
 //
-// The same product as gemm.comp, for cards that multiply four pairs of signed 8-bit integers
-// and add up the four products in one instruction. The inputs come as quantize.comp leaves
-// them: every 32 values of a token's vector are 32 signed bytes and a scale. The weights are
-// unpacked to signed bytes as well (sub_int8 in formats.glsl): the values of a quantized format
+// The same product as gemm.comp, for cards that multiply four pairs of 8-bit integers and add
+// up the four products in one instruction. The inputs come as quantize.comp leaves them: every
+// 32 values of a token's vector are 32 signed bytes and a scale. The weights are unpacked to
+// bytes as well (sub_int8 in formats.glsl): the values of a quantized format
 // are small integers already, and its scales are applied once per 32 values (per 16 for Q6_K)
 // instead of to every weight. A result differs from gemm.comp's by the rounding of the inputs
 // to 8 bits: each moves by at most half of 1/127 of the largest of its 32 values.
@@ -19,8 +19,16 @@
 //
 // The push constants are those of gemm.comp, except that the input is where quantize.comp
 // wrote the bytes and the scales, and the length of an input vector.
+//
+// Some cards multiply signed by unsigned bytes in hardware and not signed by signed ones; on
+// those the engine sets MIXED. The inputs stay signed and the weights' bytes are read as
+// unsigned: the formats whose values are small and positive give them as they are, the others
+// raise every byte by BYTE_OFFSET (formats.glsl), and BYTE_OFFSET times the sum of the input's
+// bytes comes off each half's product again, exactly, in integers.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool MIXED = false;
 
 layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
 // the same buffer read four words at a time (every matrix starts at a multiple of four)
@@ -64,6 +72,16 @@ layout(push_constant) uniform Push {
 #define INT8
 #include "formats.glsl"
 
+// the four products of a word of weight bytes and a word of input bytes, added up
+int dot4(uint q, uint x) {
+    return MIXED ? dotPacked4x8EXT(int(x), q) : dotPacked4x8EXT(int(q), int(x));
+}
+
+// the sum of a word's four input bytes
+int sum4(uint x) {
+    return dotPacked4x8EXT(int(x), 0x01010101u);
+}
+
 // one sum per row and token of the invocation
 float acc[RB][T];
 
@@ -99,11 +117,18 @@ void main() {
                 uvec4 x0 = sb4[bytes + t * byte_stride + j * 2u];
                 uvec4 x1 = sb4[bytes + t * byte_stride + j * 2u + 1u];
                 vec2 xs = sd2[scales + t * scale_stride + j];  // scale, scale times the sum of the bytes
+                // what raising the weights' bytes added to the products of the two halves
+                int raised_lo = 0;
+                int raised_hi = 0;
+                if (BYTE_OFFSET != 0) {
+                    raised_lo = BYTE_OFFSET * (sum4(x0.x) + sum4(x0.y) + sum4(x0.z) + sum4(x0.w));
+                    raised_hi = BYTE_OFFSET * (sum4(x1.x) + sum4(x1.y) + sum4(x1.z) + sum4(x1.w));
+                }
                 for (uint r = 0u; r < RB; ++r) {
-                    int lo = dotPacked4x8EXT(int(q[r][0]), int(x0.x)) + dotPacked4x8EXT(int(q[r][1]), int(x0.y))
-                           + dotPacked4x8EXT(int(q[r][2]), int(x0.z)) + dotPacked4x8EXT(int(q[r][3]), int(x0.w));
-                    int hi = dotPacked4x8EXT(int(q[r][4]), int(x1.x)) + dotPacked4x8EXT(int(q[r][5]), int(x1.y))
-                           + dotPacked4x8EXT(int(q[r][6]), int(x1.z)) + dotPacked4x8EXT(int(q[r][7]), int(x1.w));
+                    int lo = dot4(q[r][0], x0.x) + dot4(q[r][1], x0.y) + dot4(q[r][2], x0.z) + dot4(q[r][3], x0.w)
+                           - raised_lo;
+                    int hi = dot4(q[r][4], x1.x) + dot4(q[r][5], x1.y) + dot4(q[r][6], x1.z) + dot4(q[r][7], x1.w)
+                           - raised_hi;
                     acc[r][t] += xs.x * (d[r].x * float(lo) + d[r].y * float(hi)) - m[r] * xs.y;
                 }
             }

@@ -64,8 +64,12 @@ fn print_device(index: usize, d: &DeviceInfo) {
     }
     let f = &d.feat;
     println!(
-        "    subgroup    : {} lanes (min {}, max {})",
-        d.subgroup_size, d.min_subgroup_size, d.max_subgroup_size
+        "    subgroup    : {} lanes (min {}, max {}); can be held to {}: {}",
+        d.subgroup_size,
+        d.min_subgroup_size,
+        d.max_subgroup_size,
+        gpu::MATRIX_SUBGROUP,
+        yes(d.runs_subgroups_of(gpu::MATRIX_SUBGROUP))
     );
     println!(
         "    types       : f16 math {} | f16 storage {} | i8 math {} | i8 storage {}",
@@ -74,7 +78,12 @@ fn print_device(index: usize, d: &DeviceInfo) {
         yes(f.int8),
         yes(f.storage8)
     );
-    println!("    8-bit dot   : supported {} | done in hardware {}", yes(f.int_dot), yes(d.dot_accelerated));
+    println!(
+        "    8-bit dot   : supported {} | done in hardware: signed x signed {}, signed x unsigned {}",
+        yes(f.int_dot),
+        yes(d.dot_accelerated),
+        yes(d.dot_mixed_accelerated)
+    );
     if f.coop {
         let subgroup: Vec<&CoopCfg> = d.coop.iter().filter(|c| c.scope == vk::ScopeKHR::SUBGROUP).collect();
         println!(

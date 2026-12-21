@@ -36,7 +36,7 @@
 
 use crate::cpu::rope_sin_cos;
 use crate::gguf::{Gguf, TensorType};
-use crate::gpu::{Buffer, Device, DeviceInfo, Gpu, Pipeline, Recorded, Res};
+use crate::gpu::{Buffer, Device, DeviceInfo, Gpu, MATRIX_SUBGROUP, Pipeline, Recorded, Res};
 use crate::model::Config;
 use crate::pack;
 use crate::quant::dequantize;
@@ -187,10 +187,17 @@ fn block_shape(variant: Variant) -> (u32, u32) {
     }
 }
 
-/// Whether the device multiplies four pairs of signed 8-bit integers in hardware, so that
-/// gemm_int8.comp is worth running there.
+/// Whether the device multiplies four pairs of 8-bit integers in hardware, so that
+/// gemm_int8.comp is worth running there: signed by signed bytes, or at least signed by
+/// unsigned ones (some cards accelerate only that form, and the kernel has a way to use it).
 pub fn int8_ready(info: &DeviceInfo) -> bool {
-    info.feat.int_dot && info.dot_accelerated
+    info.feat.int_dot && (info.dot_accelerated || info.dot_mixed_accelerated)
+}
+
+/// gemm_int8.comp's specialization constants on a device: MIXED where the card multiplies
+/// signed by unsigned bytes in hardware but not signed by signed ones.
+pub fn int8_spec(info: &DeviceInfo) -> [u32; 1] {
+    [u32::from(!info.dot_accelerated && info.dot_mixed_accelerated)]
 }
 
 /// Whether gemm_int8.comp reads a weight format.
@@ -212,9 +219,10 @@ macro_rules! block_variants {
 
 /// Whether the device can run a variant: every one of gemm.comp's; gemm_int8.comp's where the
 /// card has the 8-bit dot product in hardware; and gemm_blocks.comp's where the card
-/// multiplies 16 x 16 x 16 matrices of 16-bit floats into 32-bit sums in subgroups of 32
-/// threads, and its shared memory holds the tile (20 pairs of 16-bit floats per row and per
-/// token) and the sums.
+/// multiplies 16 x 16 x 16 matrices of 16-bit floats into 32-bit sums, can run subgroups of 32
+/// threads (AMD's cards report 64 by default, and their matrix blocks are used through a
+/// requested 32), and its shared memory holds the tile (20 pairs of 16-bit floats per row and
+/// per token) and the sums.
 pub fn variant_fits(variant: Variant, info: &DeviceInfo) -> bool {
     match variant.kind {
         Kind::Float => return true,
@@ -225,8 +233,7 @@ pub fn variant_fits(variant: Variant, info: &DeviceInfo) -> bool {
     let shared_bytes = (variant.tokens + variant.rows) * 20 * 4 + threads / 32 * sums * 1024;
     info.coop_in_compute
         && info.feat.float16
-        && info.subgroup_size == 32
-        && (info.required_subgroup_in_compute || info.min_subgroup_size == 32)
+        && info.runs_subgroups_of(MATRIX_SUBGROUP)
         && info.coop.iter().any(|c| {
             (c.m, c.n, c.k) == (16, 16, 16)
                 && (c.a, c.b) == (vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT16)
@@ -239,7 +246,7 @@ pub fn variant_fits(variant: Variant, info: &DeviceInfo) -> bool {
 
 /// The subgroup size a variant's pipeline must be created with, when it needs one.
 pub fn gemm_subgroup(variant: Variant) -> Option<u32> {
-    (variant.kind == Kind::Blocks).then_some(32)
+    (variant.kind == Kind::Blocks).then_some(MATRIX_SUBGROUP)
 }
 
 /// 32-bit values of a variant's push constants: gemm_int8.comp takes one more than the others.
@@ -1209,6 +1216,7 @@ impl GpuEngine {
             if int8 && formats.iter().any(|ty| int8_format(*ty)) {
                 engine.p_quantize = Some(engine.add_pipeline(quantize_shader(), 6)?);
             }
+            let int8_spec = int8_spec(info);
             for ty in formats {
                 // a forced variant still needs its smaller relatives for short batches
                 let forced = opts.gemm_variant.map(|v| v.for_format(ty));
@@ -1225,7 +1233,9 @@ impl GpuEngine {
                 for variant in variants {
                     let spirv = gemm_shader(ty, variant)
                         .ok_or_else(|| format!("no batch shader {} for the weight format {}", variant.name(), ty.name()))?;
-                    let index = engine.add_pipeline_with(spirv, gemm_push_values(variant), false, gemm_subgroup(variant))?;
+                    let spec: &[u32] = if variant.kind == Kind::Int8 { &int8_spec } else { &[] };
+                    let index =
+                        engine.add_pipeline_full(spirv, gemm_push_values(variant), false, gemm_subgroup(variant), spec)?;
                     engine.p_gemm.push((ty, variant, index));
                 }
             }
@@ -2335,5 +2345,66 @@ mod tests {
         assert_eq!(gemm_variant_for(tuned, 256, 256), tuned);
         assert_eq!(gemm_variant_for(tuned, 3, 256), Variant::int8(4, 2));
         assert_eq!(gemm_variant_for(Variant::blocks(64, 128), 20, 256), Variant::blocks(32, 128));
+    }
+
+    /// A device with 16 x 16 x 16 matrix blocks of 16-bit floats and 32-bit sums whose subgroups
+    /// are `default` invocations unless a pipeline asks for another size from `min` to `max`.
+    fn matrix_device(default: u32, min: u32, max: u32) -> DeviceInfo {
+        let mut info = DeviceInfo {
+            subgroup_size: default,
+            min_subgroup_size: min,
+            max_subgroup_size: max,
+            required_subgroup_in_compute: true,
+            coop_in_compute: true,
+            max_shared_memory_bytes: 65536,
+            max_workgroup_invocations: 1024,
+            ..DeviceInfo::default()
+        };
+        info.feat.float16 = true;
+        info.feat.subgroup_size_control = true;
+        info.feat.full_subgroups = true;
+        info.coop.push(crate::gpu::CoopCfg {
+            m: 16,
+            n: 16,
+            k: 16,
+            a: vk::ComponentTypeKHR::FLOAT16,
+            b: vk::ComponentTypeKHR::FLOAT16,
+            c: vk::ComponentTypeKHR::FLOAT32,
+            result: vk::ComponentTypeKHR::FLOAT32,
+            saturating: false,
+            scope: vk::ScopeKHR::SUBGROUP,
+        });
+        info
+    }
+
+    #[test]
+    fn matrix_blocks_run_where_subgroups_of_32_can_be_had() {
+        let tile = Variant::blocks(64, 128);
+        // NVIDIA: 32 and nothing else
+        assert!(variant_fits(tile, &matrix_device(32, 32, 32)));
+        // AMD's RDNA cards: 64 unless asked, 32 when asked
+        assert!(variant_fits(tile, &matrix_device(64, 32, 64)));
+        // 64 and nothing else, as on AMD's GCN cards
+        assert!(!variant_fits(tile, &matrix_device(64, 64, 64)));
+        // a card that does not take a required size: only its default can be counted on
+        let mut unasked = matrix_device(64, 32, 64);
+        unasked.required_subgroup_in_compute = false;
+        assert!(!variant_fits(tile, &unasked));
+        // without full subgroups the tile's subgroups could come out short
+        let mut partial = matrix_device(32, 32, 32);
+        partial.feat.full_subgroups = false;
+        assert!(!variant_fits(tile, &partial));
+    }
+
+    #[test]
+    fn the_8_bit_kernel_takes_either_form_of_the_dot_product() {
+        let mut info = DeviceInfo::default();
+        info.feat.int_dot = true;
+        assert!(!int8_ready(&info), "a dot product the driver emulates is not worth the rounding");
+        info.dot_mixed_accelerated = true;
+        assert!(int8_ready(&info));
+        assert_eq!(int8_spec(&info), [1], "signed by unsigned bytes only: the kernel's mixed form");
+        info.dot_accelerated = true;
+        assert_eq!(int8_spec(&info), [0], "signed by signed where the card has it");
     }
 }

@@ -14,6 +14,7 @@ mod model;
 mod pack;
 mod probe;
 mod quant;
+mod report;
 mod run;
 mod tokenizer;
 
@@ -30,6 +31,9 @@ commands:
   inspect <model.gguf>       show what is inside a model file
   tokenize <model.gguf> <text>   print the token ids of a text
   run <model.gguf> --prompt <text>   generate text
+  report [model.gguf]        run probe, check, bench and, with a model, a check of the whole
+                             model and its speed, and write all of it to one text file
+                             (ofa-report-<date>-<time>.txt) to send back from a new card
 
 options:
   --device <index>     use this device (index as printed by probe)
@@ -115,6 +119,10 @@ fn dispatch(args: &Args) -> Result<(), String> {
         Some("probe") => probe::run(&gpu::Gpu::new(args.flag("--validate"))?),
         Some("bench") => bench::run(&gpu::Gpu::new(args.flag("--validate"))?, args.number("--device")?),
         Some("check") => check::run(&gpu::Gpu::new(args.flag("--validate"))?, args.number("--device")?),
+        Some("report") => report::run(&report::ReportOptions {
+            model: args.positional.get(1).map(PathBuf::from),
+            device: args.number("--device")?,
+        }),
         Some("inspect") => run::inspect(&model()?),
         Some("tokenize") => {
             let text = text_argument(args.positional.get(2).ok_or("a text is needed")?)?;

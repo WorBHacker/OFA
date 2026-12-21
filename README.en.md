@@ -25,7 +25,9 @@ The code has not run on an AMD card yet.
   1.8 times faster than the plain batch kernel on an RTX 5080. The blocks compute in 16-bit
   floats, so the weights and the inputs are rounded on the way in: token scores differ from
   the reference by up to 0.03 instead of 0.0003, and every token chosen on the prompts tried
-  stayed the same.
+  stayed the same. The block kernel is written for subgroups of 32 threads. AMD's cards report
+  64 by default and give 32 on request (llama.cpp does the same), so the engine asks every
+  card that allows it for 32. This has not been tried on an AMD card yet.
 - On cards with a hardware 8-bit dot product (the DOT class in `ofa probe`) the batch is
   multiplied in integers. The inputs are rounded to 8-bit integers, 32 values to a shared
   scale. The weights of the quantized formats (Q4_0, Q5_0, Q8_0, Q4_K, Q6_K) are small
@@ -33,9 +35,12 @@ The code has not run on an AMD card yet.
   of to every weight. One instruction of the card multiplies four pairs of such numbers and
   adds up the products. On Intel integrated graphics the prompt became 2.7 times faster on the
   7B and 2.3 times on the 0.5B. The price of that speed is the rounding of the inputs: token
-  scores differ from the reference by up to 0.56 (up to 0.03 with matrix blocks), and every
-  token chosen on the prompts tried stayed the same. llama.cpp rounds the inputs to 8 bits the
-  same way (its `mul_mmq` shaders).
+  scores differ from the reference by up to 0.56 (up to 0.03 with matrix blocks). Where two
+  tokens are nearly even, the choice can change: on one of the texts tried, the 0.5B changed
+  it at 3 steps of 17. llama.cpp rounds the inputs to 8 bits the same way (its `mul_mmq`
+  shaders). If a card multiplies only signed by unsigned bytes in hardware (a case llama.cpp
+  handles too), the kernel reads the weights as unsigned: the bytes of Q8_0 and Q6_K are
+  raised by 128, and what that adds is taken off again exactly, in integers.
 - Which kernel each matrix gets (exact, matrix blocks or 8-bit) the engine decides by timing
   them on the card. The 8-bit kernel replaces matrix blocks only when it is at least a
   quarter faster. `--exact` keeps to exact 32-bit multiplication.
@@ -64,7 +69,17 @@ The code has not run on an AMD card yet.
   kernel: one token at a time (and the paired one, for gate and up), batched, batched on
   matrix blocks, and 8-bit. For the 8-bit kernel the rounding of the inputs, the kernel itself
   (against the processor with the same 8-bit inputs, to 32-bit float precision) and the cost
-  of the rounding are checked apart.
+  of the rounding are checked apart. The form of the kernel for cards that multiply signed by
+  unsigned bytes is checked on its own (the "8-bit mixed" line) where the card does that in
+  hardware.
+- `ofa report [model.gguf]` — a report for the first run on a new card. One command runs
+  `probe`, `check` and `bench` and, with a model, also a check of the whole model against the
+  processor (exact and with the fast kernels) and a speed test (with the quick and with the
+  full kernel search). Everything goes into one text file, `ofa-report-<date>-<time>.txt`,
+  with the program's version, the system, the processor and the memory. Each step runs as a
+  process of its own: if the driver crashes or hangs in one step, the rest stays in the file.
+  The file names the model by its file name only, not its path. On an RTX 5080 with the 7B
+  model the report takes about a minute and a half, most of it the processor reference.
 - `ofa inspect`, `ofa tokenize` — the contents of a model file and the tokens of a text.
 - `--verify` — runs the processor reference next to the GPU and compares every step. The
   reference keeps the weights compressed too and unpacks them row by row, so a 7-billion-weight
@@ -136,14 +151,18 @@ in `ofa bench`; the difference goes into unpacking the weights into a workgroup'
 memory and moving them in and out of it. On Intel integrated graphics, on the widest matrix of
 the 7B (Q4_K, 18944 × 3584), the 8-bit kernel does about 1.07 trillion multiply-adds per
 second and the plain one 0.34. Rounding the inputs to 8 bits takes under 1% of a batch's time.
-How the 8-bit kernel does on the RTX 5080 next to the matrix blocks has not been measured yet.
+On the RTX 5080 the quick search on the 7B (one run, 22 December) kept matrix blocks for
+nearly every matrix: the 8-bit kernel won only on the 512 × 3584 matrices (0.11 ms against
+0.17), and on the widest one it was level with the blocks (1.19 ms against 1.21).
 
 Correctness: the GPU result matches the processor reference (token scores differ by at most
 0.0003), and the reference and the tokenizer are checked against llama.cpp. The batched path
 is checked against the same reference, which goes one token at a time. With matrix blocks the
 scores differ by up to 0.03 (0.013 on the 7B); on prompts of 542 and 1588 tokens not one
 chosen token changed. With the 8-bit kernel they differ by up to 0.53 on the 7B and 0.56 on
-the 0.5B (a prompt of 542 tokens and 16–24 generated); not one chosen token changed.
+the 0.5B (a prompt of 542 tokens and 16–24 generated), and there not one chosen token
+changed. On another text, of 522 tokens, the 0.5B changed its choice at 3 steps of 17 with the
+same largest difference of 0.56; the exact path matched the reference fully on that text.
 
 ## Build and run
 
@@ -156,6 +175,7 @@ cargo run --release -- probe
 cargo run --release -- bench
 cargo run --release -- check
 cargo run --release -- run model.gguf --prompt "Hello! Who are you?"
+cargo run --release -- report model.gguf
 ```
 
 Useful `run` options: `--device <index>` (as printed by `probe`), `--verify`, `--profile`,

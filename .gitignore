@@ -1,4 +1,6 @@
 /target
 /models
+# what `ofa report` writes where it is run
+ofa-report-*.txt
 # the private chat the project grew out of: not for the public repository
 AMD.docx

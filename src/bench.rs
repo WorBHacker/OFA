@@ -281,7 +281,8 @@ fn coop_kernel(dev: &Device, shape: Shape, data: &FloatData, rng: &mut Rng, tile
     let wide = cfg.result == vk::ComponentTypeKHR::FLOAT32;
     let table = if wide { &COOP_F32 } else { &COOP_F16 };
     let spirv = table.iter().find(|(t, _)| *t == tile).ok_or("no shader for this tile size")?.1;
-    let subgroup = dev.info.subgroup_size;
+    // one subgroup per workgroup, of the size the engine's matrix-block kernels use
+    let subgroup = crate::gpu::MATRIX_SUBGROUP;
     let spec = [shape.m as u32, shape.n as u32, shape.k as u32, cfg.m, cfg.n, cfg.k, subgroup];
     let groups = ((shape.n / (tile * ln)) as u32, (shape.m / (tile * lm)) as u32, 1);
     let element = if wide { 4 } else { 2 };

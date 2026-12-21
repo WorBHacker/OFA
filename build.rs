@@ -82,10 +82,30 @@ fn find_compiler() -> Option<PathBuf> {
     Command::new(exe).arg("--version").output().ok().map(|_| PathBuf::from(exe))
 }
 
+/// The commit the program is built from, for `ofa report`: a short hash, or "unknown" outside a
+/// git checkout. Cargo runs this script again when HEAD or the branch it points at moves.
+fn commit() -> String {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let mut watched = vec!["HEAD".to_string()];
+    watched.extend(git(&["symbolic-ref", "-q", "HEAD"]));
+    for name in watched {
+        // a branch packed into packed-refs has no file of its own; a missing file would make
+        // cargo run this script on every build
+        if let Some(path) = git(&["rev-parse", "--git-path", &name]).filter(|p| Path::new(p).exists()) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into())
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    println!("cargo:rustc-env=OFA_COMMIT={}", commit());
 
     let compiler = find_compiler().unwrap_or_else(|| {
         panic!(

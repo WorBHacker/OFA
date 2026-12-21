@@ -354,12 +354,13 @@ fn read_8_bits(x: &[f32], words: &[u32], pairs: &[f32]) -> (Vec<f32>, f64) {
 
 /// The 8-bit kernel of one size: the inputs of the batch go through quantize.comp, then the
 /// kernel multiplies them, over every shape, in one dispatch and in `pieces`, plain into the
-/// state and with a bias into the cache.
-fn check_int8(dev: &Device, ty: TensorType, variant: Variant, rng: &mut Rng) -> Res<Int8Errors> {
+/// state and with a bias into the cache. With `mixed` the kernel multiplies signed by unsigned
+/// bytes, as on cards that do only that in hardware.
+fn check_int8(dev: &Device, ty: TensorType, variant: Variant, mixed: bool, rng: &mut Rng) -> Res<Int8Errors> {
     let layout = pack::layout(ty).ok_or("no device layout")?;
     let quantize = dev.pipeline(quantize_shader(), &[], 4, None, 24, 1)?;
     let spirv = gemm_shader(ty, variant).ok_or("no shader")?;
-    let gemm = match dev.pipeline(spirv, &[], 4, None, gemm_push_values(variant) * 4, 1) {
+    let gemm = match dev.pipeline(spirv, &[u32::from(mixed)], 4, None, gemm_push_values(variant) * 4, 1) {
         Ok(gemm) => gemm,
         Err(e) => {
             dev.destroy(quantize);
@@ -570,48 +571,59 @@ pub fn run(gpu: &Gpu, only: Option<usize>) -> Res<()> {
             // the 8-bit kernel where the device has the dot product in hardware: the rounding of
             // the inputs, in steps of their scale (a hair over a half is a value that fell on a
             // half); the kernel against the processor with the same bytes, held to float
-            // precision; and what the rounding costs against the exact product
+            // precision; and what the rounding costs against the exact product. Each form of
+            // the kernel the card does in hardware is checked: signed by signed bytes ("8-bit
+            // kernel") and signed by unsigned ones ("8-bit mixed"); the inputs and their cost
+            // are the same for both and shown once
             if int8_ready(info) && int8_format(ty) {
-                let (mut worst, mut error) = (Int8Errors::default(), None);
-                for (t, r) in GEMM_VARIANTS {
-                    let variant = Variant::int8(t, r);
-                    match check_int8(&dev, ty, variant, &mut rng) {
-                        Ok(found) => {
-                            worse(&mut worst.step, found.step);
-                            worse(&mut worst.own, found.own);
-                            worse(&mut worst.cost, found.cost);
-                        }
-                        Err(e) => {
-                            error = Some(format!("{}: {e}", variant.name()));
-                            break;
-                        }
-                    }
-                }
-                match error {
-                    None => {
-                        let lines =
-                            [("8-bit inputs", worst.step, 0.5001), ("8-bit kernel", worst.own, 1e-5), ("8-bit cost", worst.cost, 1e-2)];
-                        for (what, value, bound) in lines {
-                            let pass = value <= bound;
-                            if !pass {
-                                failures += 1;
+                let forms = [(false, "8-bit kernel", info.dot_accelerated), (true, "8-bit mixed", info.dot_mixed_accelerated)];
+                let mut first = true;
+                for (mixed, kernel_line, _) in forms.into_iter().filter(|form| form.2) {
+                    let (mut worst, mut error) = (Int8Errors::default(), None);
+                    for (t, r) in GEMM_VARIANTS {
+                        let variant = Variant::int8(t, r);
+                        match check_int8(&dev, ty, variant, mixed, &mut rng) {
+                            Ok(found) => {
+                                worse(&mut worst.step, found.step);
+                                worse(&mut worst.own, found.own);
+                                worse(&mut worst.cost, found.cost);
                             }
-                            println!(
-                                "  {:<6} {:<12} {:>13} {:>9} {:>15.1e} {:>12}  {}",
-                                ty.name(),
-                                what,
-                                "both shapes",
-                                format!("{} kinds", GEMM_VARIANTS.len()),
-                                value,
-                                "",
-                                if pass { "ok" } else { "FAILED" }
-                            );
+                            Err(e) => {
+                                error = Some(format!("{}: {e}", variant.name()));
+                                break;
+                            }
                         }
                     }
-                    Some(e) => {
-                        failures += 1;
-                        println!("  {:<6} {:<12} could not run: {e}", ty.name(), "8-bit kernel");
+                    match error {
+                        None => {
+                            let mut lines = vec![(kernel_line, worst.own, 1e-5)];
+                            if first {
+                                lines.insert(0, ("8-bit inputs", worst.step, 0.5001));
+                                lines.push(("8-bit cost", worst.cost, 1e-2));
+                            }
+                            for (what, value, bound) in lines {
+                                let pass = value <= bound;
+                                if !pass {
+                                    failures += 1;
+                                }
+                                println!(
+                                    "  {:<6} {:<12} {:>13} {:>9} {:>15.1e} {:>12}  {}",
+                                    ty.name(),
+                                    what,
+                                    "both shapes",
+                                    format!("{} kinds", GEMM_VARIANTS.len()),
+                                    value,
+                                    "",
+                                    if pass { "ok" } else { "FAILED" }
+                                );
+                            }
+                        }
+                        Some(e) => {
+                            failures += 1;
+                            println!("  {:<6} {:<12} could not run: {e}", ty.name(), kernel_line);
+                        }
                     }
+                    first = false;
                 }
             }
         }

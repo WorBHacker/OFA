@@ -104,7 +104,11 @@ pub struct Features {
     pub maintenance4: bool,
 }
 
-#[derive(Clone, Debug)]
+/// The subgroup size the matrix-block shaders are written for: 32 invocations, which NVIDIA's
+/// cards run by default and AMD's RDNA cards on request (their default is 64).
+pub const MATRIX_SUBGROUP: u32 = 32;
+
+#[derive(Clone, Debug, Default)]
 pub struct DeviceInfo {
     pub pd: vk::PhysicalDevice,
     pub name: String,
@@ -120,8 +124,11 @@ pub struct DeviceInfo {
     pub max_subgroup_size: u32,
     pub required_subgroup_in_compute: bool,
     pub feat: Features,
-    /// Is the packed signed 8-bit dot product done in hardware (not emulated by the driver)?
+    /// Is the packed 8-bit dot product of signed by signed bytes done in hardware (not emulated
+    /// by the driver)?
     pub dot_accelerated: bool,
+    /// The same for signed by unsigned bytes. Some cards accelerate only one of the two.
+    pub dot_mixed_accelerated: bool,
     pub coop: Vec<CoopCfg>,
     pub coop_in_compute: bool,
     /// Alignment for importing host memory (VK_EXT_external_memory_host), the base of a cross-device bridge.
@@ -189,16 +196,27 @@ impl DeviceInfo {
             && f.storage16
             && f.memory_model
             && f.maintenance4
-            && f.subgroup_size_control
-            && f.full_subgroups
+            && self.runs_subgroups_of(MATRIX_SUBGROUP)
             && self.coop_f16().is_some();
         if matrix_ready {
             Tier::Matrix
-        } else if f.int_dot && self.dot_accelerated {
+        } else if f.int_dot && (self.dot_accelerated || self.dot_mixed_accelerated) {
             Tier::Dot
         } else {
             Tier::Base
         }
+    }
+
+    /// Whether a compute shader can be held to full subgroups of exactly `size` invocations:
+    /// where that is the only size the card has (NVIDIA's 32), or where it takes a required size
+    /// for compute shaders and `size` is in its range. AMD's RDNA cards report 64 as their
+    /// default and run 32 on request; GCN cards run 64 only.
+    pub fn runs_subgroups_of(&self, size: u32) -> bool {
+        let only_size = self.min_subgroup_size == size && self.max_subgroup_size == size;
+        let on_request = self.feat.subgroup_size_control
+            && self.required_subgroup_in_compute
+            && (self.min_subgroup_size..=self.max_subgroup_size).contains(&size);
+        self.feat.full_subgroups && (only_size || on_request)
     }
 
     /// Device-local memory this process may still take, by the driver's own budget.
@@ -281,6 +299,7 @@ impl Gpu {
             required_subgroup_in_compute: false,
             feat: Features::default(),
             dot_accelerated: false,
+            dot_mixed_accelerated: false,
             coop: Vec::new(),
             coop_in_compute: false,
             host_import_alignment: None,
@@ -340,6 +359,7 @@ impl Gpu {
         info.max_subgroup_size = p13.max_subgroup_size;
         info.required_subgroup_in_compute = p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         info.dot_accelerated = p13.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE;
+        info.dot_mixed_accelerated = p13.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE;
         info.coop_in_compute =
             has_coop && p_coop.cooperative_matrix_supported_stages.contains(vk::ShaderStageFlags::COMPUTE);
         info.host_import_alignment = has_host.then_some(p_host.min_imported_host_pointer_alignment);
@@ -764,7 +784,7 @@ impl Device {
                 .specialization_info(&spec_info);
             if let Some(size) = one_subgroup {
                 stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
-                if self.info.required_subgroup_in_compute {
+                if self.info.required_subgroup_in_compute && self.info.feat.subgroup_size_control {
                     subgroup = subgroup.required_subgroup_size(size);
                     stage = stage.push_next(&mut subgroup);
                 }

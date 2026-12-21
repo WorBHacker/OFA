@@ -30,16 +30,20 @@
 //                              of the block at word b (for the formats with 4-value blocks, of
 //                              the eight blocks starting there, of which only the first `left`
 //                              values exist: the rest come out as zeros)
-// A shader that multiplies with 8-bit integers (gemm_int8.comp) defines INT8 and gets, for the
-// quantized formats only:
+// A shader that multiplies with 8-bit integers (gemm_int8.comp) defines INT8, declares
+//   bool MIXED   whether the weights' bytes are multiplied as unsigned ones
+// and gets, for the quantized formats only:
 //   SUBS                       sub-blocks of 32 values per block
+//   BYTE_OFFSET                0, or with MIXED what every byte of a format whose values can
+//                              be negative was raised by to make it unsigned
 //   sub_int8(b, i, q, d, m)    sub-block i of the block at word b as eight words of four signed
-//                              bytes, value 4j + c in byte c of word j. With an input whose 32
-//                              values are bytes times a scale, the sub-block's product is the
-//                              scale times d.x * (dot product of words 0-3 with the input's
-//                              bytes) + d.y * (the same of words 4-7) - m * (sum of the bytes):
-//                              m takes off an offset or a minimum the format subtracts from
-//                              every value
+//                              bytes (with MIXED unsigned ones), value 4j + c in byte c of word
+//                              j. With an input whose 32 values are bytes times a scale, the
+//                              sub-block's product is the scale times d.x * (dot product of
+//                              words 0-3 with the input's bytes, less BYTE_OFFSET times the
+//                              sum of those bytes) + d.y * (the same of words 4-7) - m * (sum
+//                              of all the bytes): m takes off an offset or a minimum the format
+//                              subtracts from every value
 // The arithmetic follows ggml's dequantization, so the values are the ones llama.cpp uses.
 
 uvec4 bytes4(uint v) {
@@ -248,6 +252,7 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 
 #ifdef INT8
 const uint SUBS = 1u;
+const int BYTE_OFFSET = 0;
 
 // the nibbles as they are, 0-15; the offset of 8 is taken off through the input's sum
 void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
@@ -353,6 +358,7 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 
 #ifdef INT8
 const uint SUBS = 1u;
+const int BYTE_OFFSET = 0;
 
 // bit c of t to bit 4 of byte c: the four copies of t the product makes do not overlap
 uint fifth_bits(uint t) {
@@ -436,10 +442,13 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 
 #ifdef INT8
 const uint SUBS = 1u;
+const int BYTE_OFFSET = MIXED ? 128 : 0;
 
+// the signed bytes as they are; with MIXED their top bits flipped, which raises each by 128
 void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
+    uint flip = MIXED ? 0x80808080u : 0u;
     for (uint k = 0u; k < 8u; ++k) {
-        q[k] = w[b + 1u + k];
+        q[k] = w[b + 1u + k] ^ flip;
     }
     d = vec2(uintBitsToFloat(w[b]));
     m = 0.0;
@@ -676,6 +685,7 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 
 #ifdef INT8
 const uint SUBS = 8u;
+const int BYTE_OFFSET = 0;
 
 // sub-block i: the low (i even) or high (i odd) nibbles of the 32 bytes of group i / 2, as
 // they are; the minimum is taken off through the input's sum
@@ -875,10 +885,12 @@ void unpack32(uint b, uint i, uint left, out vec4 v[8]) {
 
 #ifdef INT8
 const uint SUBS = 8u;
+const int BYTE_OFFSET = MIXED ? 128 : 0;
 
 // run i, as unpack32 takes it. The offset of 32 comes off byte by byte: for q from 0 to 63,
 // q + 96 stays within its byte, and flipping the top bit of that leaves q - 32 as a signed
-// byte. The two halves of the run have sub-scales of their own, hence d.x and d.y.
+// byte; with MIXED the unflipped q + 96 is q - 32 raised by 128. The two halves of the run
+// have sub-scales of their own, hence d.x and d.y.
 void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
     uint half_index = i >> 2;
     uint quarter = i & 3u;
@@ -888,7 +900,7 @@ void sub_int8(uint b, uint i, out uint q[8], out vec2 d, out float m) {
     uint pair = quarter * 2u;
     for (uint k = 0u; k < 8u; ++k) {
         uint v = ((w[lo + k] >> nibble) & 0x0F0F0F0Fu) | (((w[hi + k] >> pair) & 0x03030303u) << 4);
-        q[k] = (v + 0x60606060u) ^ 0x80808080u;
+        q[k] = (v + 0x60606060u) ^ (MIXED ? 0u : 0x80808080u);
     }
     float scale = uintBitsToFloat(w[b]);
     uint sc = half_index * 8u + quarter * 2u;
