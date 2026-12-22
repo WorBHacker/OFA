@@ -25,6 +25,10 @@ The code has not run on an AMD card yet.
   next message, so the context reads exactly like the whole conversation written as one text.
   When the room runs out, the chat says so; `--ctx` sets its size. The batch kernels are chosen
   at the start, because in the middle of a conversation the search would spoil the context.
+  Ctrl+C stops the answer and not the program: what was said stays in the conversation. If the
+  answer has not begun, the message is taken back as if it had not been sent; the card still
+  finishes the batch it is on, which takes a few seconds on a slow card with a large model. When
+  the messages come from a file or another program, Ctrl+C ends OFA as usual.
 - Picking tokens. With no options `run` and `chat` always take the likeliest token. With
   randomness: `--temp` (temperature), `--top-k`, `--top-p`, `--min-p` and `--seed`. The cuts
   come first and the temperature after them, as in llama.cpp by default. The makers of Qwen2.5

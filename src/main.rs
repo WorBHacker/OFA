@@ -7,6 +7,7 @@ mod bench;
 mod chat;
 mod check;
 mod cpu;
+mod ctrl_c;
 mod engine;
 mod gguf;
 mod gpu;
@@ -35,7 +36,7 @@ commands:
   tokenize <model.gguf> <text>   print the token ids of a text
   run <model.gguf> --prompt <text>   generate text
   chat <model.gguf>          talk to the model, which remembers the conversation: every line is
-                             a message, /new starts over, /exit leaves
+                             a message, /new starts over, /exit leaves, Ctrl+C stops an answer
   report [model.gguf]        run probe, check, bench and, with a model, a check of the whole
                              model and its speed, and write all of it to one text file
                              (ofa-report-<date>-<time>.txt) to send back from a new card

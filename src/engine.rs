@@ -1986,10 +1986,11 @@ impl GpuEngine {
         Ok(want_logits.then(|| self.read_logits()))
     }
 
-    /// Forgets every token fed so far: the next one goes to position 0. What they left in the
-    /// cache is written over before anything reads it.
-    pub fn reset(&mut self) {
-        self.pos = 0;
+    /// Forgets the tokens fed after the first `pos` ones: the next one goes to position `pos`.
+    /// What they left in the cache is written over before anything reads it.
+    pub fn rewind(&mut self, pos: usize) {
+        assert!(pos <= self.pos, "position {pos} has not been reached yet");
+        self.pos = pos;
     }
 
     /// Feeds several tokens at the next positions, a batch at a time. Returns the scores for

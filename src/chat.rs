@@ -7,7 +7,11 @@
 //! ends an answer with is a signal to stop and is never fed, nor is the line break after it,
 //! nor the last token of an answer that was cut short. The conversation owes them to the
 //! engine, and they go in ahead of the next message.
+//!
+//! Ctrl+C stops an answer. What was said of it stays in the conversation. When nothing was, the
+//! message is taken back, so that a long text sent by mistake is not read to its end.
 
+use crate::ctrl_c;
 use crate::engine::TUNE_QUICK_TOKENS;
 use crate::gguf::Gguf;
 use crate::gpu::Res;
@@ -15,6 +19,7 @@ use crate::model;
 use crate::run::{self, CHAT_ANSWER_END, CHAT_START, Setup, Stream, chat_message};
 use crate::sample::{Sampler, Sampling};
 use crate::tokenizer::Tokenizer;
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 pub struct ChatOptions {
@@ -56,6 +61,11 @@ enum End {
     Limit,
     /// The context has no room for another token.
     Context,
+    /// The user stopped it.
+    Stopped,
+    /// The user stopped it before its first token: the message is taken back, and the engine
+    /// has to forget what it has read of it.
+    Unsaid,
 }
 
 /// How an answer went.
@@ -100,21 +110,34 @@ impl Talk {
         self.held + self.owed.len() + message.len() < self.n_ctx
     }
 
-    /// Feeds a message that fits and takes an answer to it, at most `limit` tokens long.
-    /// `feed` puts tokens into the engine's context and returns the scores for the one after
-    /// them, `pick` chooses it by the scores and `show` prints it.
+    /// Feeds a message that fits, `batch` tokens at a time, and takes an answer to it, at most
+    /// `limit` tokens long. `feed` puts tokens into the engine's context and returns the scores
+    /// for the one after them when asked, `pick` chooses it by the scores and `show` prints it.
+    /// `stopped` says whether the user has had enough.
     fn answer(
         &mut self,
         message: &[u32],
+        batch: usize,
         limit: usize,
-        mut feed: impl FnMut(&[u32]) -> Res<Vec<f32>>,
+        mut feed: impl FnMut(&[u32], bool) -> Res<Option<Vec<f32>>>,
         mut pick: impl FnMut(&[f32]) -> u32,
         mut show: impl FnMut(u32),
+        stopped: impl Fn() -> bool,
     ) -> Res<Answer> {
+        const NO_SCORES: &str = "the engine returned no scores";
         let started = Instant::now();
         let tokens = [self.owed.as_slice(), message].concat();
-        let mut scores = feed(&tokens)?;
-        self.held += tokens.len();
+        let (mut read, mut scores) = (0, None);
+        for part in tokens.chunks(batch) {
+            read += part.len();
+            scores = feed(part, read == tokens.len())?;
+            if stopped() {
+                let read_time = started.elapsed();
+                return Ok(Answer { end: End::Unsaid, read, read_time, written: 0, write_time: Duration::ZERO });
+            }
+        }
+        let mut scores = scores.ok_or(NO_SCORES)?;
+        self.held += read;
         let read_time = started.elapsed();
 
         let started = Instant::now();
@@ -128,7 +151,10 @@ impl Talk {
                 if self.held == self.n_ctx {
                     break End::Context;
                 }
-                scores = feed(&[token])?;
+                if stopped() {
+                    break End::Stopped;
+                }
+                scores = feed(&[token], true)?.ok_or(NO_SCORES)?;
                 self.held += 1;
                 last = None;
             }
@@ -141,7 +167,7 @@ impl Talk {
             last = Some(next);
         };
         self.owed = last.into_iter().chain(self.close.iter().copied()).collect();
-        Ok(Answer { end, read: tokens.len(), read_time, written, write_time: started.elapsed() })
+        Ok(Answer { end, read, read_time, written, write_time: started.elapsed() })
     }
 }
 
@@ -167,10 +193,15 @@ pub fn chat(opts: &ChatOptions) -> Res<()> {
     if let Some(how) = sampler.describe() {
         eprintln!("sampling: {how}");
     }
-    eprintln!("chat: every line is a message; /new starts over, /exit leaves");
+    // messages from a file or another program have nobody at the keyboard to talk on after a
+    // stopped answer, so there Ctrl+C ends the program as usual
+    let stops = std::io::stdin().is_terminal() && ctrl_c::take_over();
+    let how_to_stop = if stops { ", Ctrl+C stops an answer" } else { "" };
+    eprintln!("chat: every line is a message; /new starts over, /exit leaves{how_to_stop}");
 
     let mut line = String::new();
     loop {
+        ctrl_c::answer_is_over();
         eprint!("\n> ");
         line.clear();
         if std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read a message: {e}"))? == 0 {
@@ -182,8 +213,8 @@ pub fn chat(opts: &ChatOptions) -> Res<()> {
             Line::Empty => continue,
             Line::Exit => return Ok(()),
             Line::New => {
-                engine.reset();
                 talk.restart();
+                engine.rewind(talk.held);
                 eprintln!("a new conversation: the model remembers nothing of the last one");
                 continue;
             }
@@ -204,13 +235,21 @@ pub fn chat(opts: &ChatOptions) -> Res<()> {
             continue;
         }
         let mut stream = Stream::default();
+        ctrl_c::answer_begins();
         let answer = talk.answer(
             &message,
+            engine.batch().max(1), // as the engine splits them itself, so the scores are the same
             opts.max_tokens,
-            |tokens| engine.feed(tokens, true)?.ok_or_else(|| "the engine returned no scores".into()),
+            |tokens, want_scores| engine.feed(tokens, want_scores),
             |scores| sampler.pick(scores),
             |token| stream.push(&tokenizer.bytes_of(token)),
+            ctrl_c::pressed,
         )?;
+        if answer.end == End::Unsaid {
+            engine.rewind(talk.held);
+            eprintln!("stopped before the answer began: the message is taken back, as if it had not been sent");
+            continue;
+        }
         println!();
         eprintln!(
             "[prompt: {} tokens in {:.2} s | answer: {} tokens, {:.1} tokens/s{} | context: {} of {n_ctx}]",
@@ -218,7 +257,11 @@ pub fn chat(opts: &ChatOptions) -> Res<()> {
             answer.read_time.as_secs_f64(),
             answer.written,
             answer.written as f64 / answer.write_time.as_secs_f64().max(1e-9),
-            if answer.end == End::Limit { ", cut short by --max-tokens" } else { "" },
+            match answer.end {
+                End::Limit => ", cut short by --max-tokens",
+                End::Stopped => ", stopped by Ctrl+C",
+                _ => "",
+            },
             talk.held
         );
         if answer.end == End::Context {
@@ -246,22 +289,51 @@ mod tests {
         Talk::new(tokens(CHAT_START), tokens(CHAT_ANSWER_END), vec![IM_END], n_ctx)
     }
 
+    /// How many tokens of a message the engine of the tests takes at once.
+    const BATCH: usize = 16;
+
     /// Sends a message to a model that wants to say `reply` and nothing more. `context` is the
     /// engine's. Returns what was shown of the reply and what ended it.
     fn exchange(talk: &mut Talk, context: &mut Vec<u32>, message: &str, reply: &str, limit: usize) -> (String, End) {
+        exchange_until(talk, context, message, reply, limit, usize::MAX)
+    }
+
+    /// The same with a user who stops the answer once the engine has been fed `patience` times.
+    fn exchange_until(
+        talk: &mut Talk,
+        context: &mut Vec<u32>,
+        message: &str,
+        reply: &str,
+        limit: usize,
+        patience: usize,
+    ) -> (String, End) {
         let mut reply = tokens(reply).into_iter().chain([IM_END]);
         let mut shown = String::new();
-        let feed = |tokens: &[u32]| {
+        let fed = std::cell::Cell::new(0);
+        let feed = |tokens: &[u32], want_scores: bool| {
+            fed.set(fed.get() + 1);
+            assert!((1..=BATCH).contains(&tokens.len()));
             context.extend(tokens);
-            let mut scores = vec![0.0; 128];
-            scores[reply.next().unwrap() as usize] = 1.0;
-            Ok(scores)
+            Ok(want_scores.then(|| {
+                let mut scores = vec![0.0; 128];
+                scores[reply.next().unwrap() as usize] = 1.0;
+                scores
+            }))
         };
         let show = |token| shown.push(char::from_u32(token).unwrap());
-        let answer = talk.answer(&tokens(&chat_message(message)), limit, feed, argmax, show).unwrap();
+        let stopped = || fed.get() >= patience;
+        let answer = talk.answer(&tokens(&chat_message(message)), BATCH, limit, feed, argmax, show, stopped).unwrap();
         assert_eq!(answer.written, shown.len());
+        if answer.end == End::Unsaid {
+            context.truncate(talk.held);
+        }
         assert_eq!(talk.held, context.len());
         (shown, answer.end)
+    }
+
+    /// How many times the engine is fed to read this many tokens.
+    fn feeds(tokens: usize) -> usize {
+        tokens.div_ceil(BATCH)
     }
 
     #[test]
@@ -292,6 +364,29 @@ mod tests {
             whole += CHAT_ANSWER_END;
         }
         context.extend(&talk.owed);
+        assert_eq!(context, tokens(&whole));
+    }
+
+    #[test]
+    fn a_stopped_answer_stays_in_the_conversation_as_far_as_it_was_said() {
+        let (mut talk, mut context) = (talk(1000), Vec::new());
+        // stopped while the start and the first message are being read
+        let first = talk.owed.len() + tokens(&chat_message("I am Ann.")).len();
+        assert!(feeds(first) > 2);
+        for patience in [1, 2, feeds(first)] {
+            let end = exchange_until(&mut talk, &mut context, "I am Ann.", "Hello!", 99, patience);
+            assert_eq!(end, ("".into(), End::Unsaid));
+            assert!(context.is_empty());
+        }
+        // sent again, and stopped with three tokens said, the last of them not fed yet
+        let patience = feeds(first) + 2;
+        let end = exchange_until(&mut talk, &mut context, "I am Ann.", "Hello!", 99, patience);
+        assert_eq!(end, ("Hel".into(), End::Stopped));
+        // a message taken back leaves what the last answer owes to the next one
+        assert_eq!(exchange_until(&mut talk, &mut context, "Oops", "What?", 99, 1), ("".into(), End::Unsaid));
+        assert_eq!(exchange(&mut talk, &mut context, "Go on", "lo!", 99), ("lo!".into(), End::Model));
+
+        let whole = run::chat_prompt("I am Ann.") + "Hel" + CHAT_ANSWER_END + &chat_message("Go on") + "lo!";
         assert_eq!(context, tokens(&whole));
     }
 
