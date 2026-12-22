@@ -18,6 +18,20 @@ The code has not run on an AMD card yet.
 - `ofa run` — text generation with qwen2-architecture models from GGUF files. The weights stay
   on the card compressed as in the file (F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q6_K) and are
   unpacked by the shader while it multiplies. Tensors go from the file to the card one at a time.
+- `ofa chat` — a conversation with a model that remembers what was said. A line is a message,
+  `/new` starts over, `/exit` leaves. The keys and values of the whole conversation stay on the
+  card, so a message costs only its own new tokens and the history is never computed again. The
+  end of the last answer (`<|im_end|>` and a line break) goes into the context together with the
+  next message, so the context reads exactly like the whole conversation written as one text.
+  When the room runs out, the chat says so; `--ctx` sets its size. The batch kernels are chosen
+  at the start, because in the middle of a conversation the search would spoil the context.
+- Picking tokens. With no options `run` and `chat` always take the likeliest token. With
+  randomness: `--temp` (temperature), `--top-k`, `--top-p`, `--min-p` and `--seed`. The cuts
+  come first and the temperature after them, as in llama.cpp by default. The makers of Qwen2.5
+  suggest `--temp 0.7 --top-k 20 --top-p 0.8` (and a repetition penalty, which OFA does not
+  have). That costs about 0.2 ms per token, and up to 0.4 ms without `--top-k`: on an RTX 5080
+  it makes generation 12–22% slower on the 0.5B and 2–3% on the 7B, which is within the
+  spread of the measurements.
 - The prompt is processed in batches: its tokens go through the layers together, 256 at a time
   (`--batch`), and every matrix is read and unpacked once per group of tokens instead of once
   per token. It works on any card: the kernel uses plain float arithmetic.
@@ -87,8 +101,7 @@ The code has not run on an AMD card yet.
 - `--profile` — after generation, shows how much time each stage takes: for one token and for
   a batch of the prompt.
 
-Not there yet: other model architectures, sampling with randomness, running on several devices
-at once.
+Not there yet: other model architectures, running on several devices at once.
 
 ## Measurements
 
@@ -164,6 +177,13 @@ the 0.5B (a prompt of 542 tokens and 16–24 generated), and there not one chose
 changed. On another text, of 522 tokens, the 0.5B changed its choice at 3 steps of 17 with the
 same largest difference of 0.56; the exact path matched the reference fully on that text.
 
+The chat is checked against `ofa run --raw --exact` on the whole text of the same conversation:
+on the 0.5B, on both cards, with `--exact` and the likeliest token, every answer of three
+conversations of three messages came out word for word the same, also after a message of 517
+tokens. Without `--exact` answers may differ from run to run, even with the same `--seed`: the
+kernels are chosen by timing, and those that round, the 8-bit one above all, amplify the
+slightest differences in the scores. To repeat an answer, use `--exact`.
+
 ## Build and run
 
 You need [Rust](https://rustup.rs) and the [Vulkan SDK](https://vulkan.lunarg.com): the shaders
@@ -175,12 +195,15 @@ cargo run --release -- probe
 cargo run --release -- bench
 cargo run --release -- check
 cargo run --release -- run model.gguf --prompt "Hello! Who are you?"
+cargo run --release -- chat model.gguf --temp 0.7 --top-k 20 --top-p 0.8
 cargo run --release -- report model.gguf
 ```
 
 Useful `run` options: `--device <index>` (as printed by `probe`), `--verify`, `--profile`,
 `--max-tokens <n>`, `--ctx <n>`, `--batch <n>` (prompt tokens at a time; 1 for one by one),
 `--tune`, `--exact` (no matrix blocks and no 8-bit kernel), `--cpu` (processor reference only).
+`chat` takes the same options except `--verify`, `--profile` and `--cpu`; `--max-tokens` limits
+every answer, and without it the model answers until it is done.
 
 ## License
 

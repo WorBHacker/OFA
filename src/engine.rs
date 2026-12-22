@@ -1903,6 +1903,12 @@ impl GpuEngine {
         Ok(want_logits.then(|| self.read_logits()))
     }
 
+    /// Forgets every token fed so far: the next one goes to position 0. What they left in the
+    /// cache is written over before anything reads it.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
     /// Feeds several tokens at the next positions, a batch at a time. Returns the scores for
     /// the token that follows the last one when asked.
     pub fn feed(&mut self, tokens: &[u32], want_logits: bool) -> Res<Option<Vec<f32>>> {

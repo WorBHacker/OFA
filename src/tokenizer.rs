@@ -212,6 +212,14 @@ impl Tokenizer {
         if self.add_bos {
             out.extend(self.bos);
         }
+        out.extend(self.encode_more(text));
+        out
+    }
+
+    /// The same for a text that goes on from an earlier one: without the token some models
+    /// want in front of everything.
+    pub fn encode_more(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
             // the earliest special token in the rest of the text; the longest one wins a tie

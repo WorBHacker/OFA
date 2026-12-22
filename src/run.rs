@@ -1,36 +1,28 @@
 //! `ofa run`, `ofa inspect`, `ofa tokenize`: loading a model and generating text.
 
 use crate::cpu::{CpuEngine, argmax};
+use crate::engine::GpuEngine;
 use crate::gguf::{Gguf, TensorType};
 use crate::gpu::{Gpu, Res};
 use crate::model::{self, Config};
+use crate::sample::{Sampler, Sampling};
 use crate::tokenizer::Tokenizer;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub struct RunOptions {
+/// The model, the card and how to use it: what `ofa run` and `ofa chat` both ask.
+pub struct Setup {
     pub model: PathBuf,
-    pub prompt: String,
-    /// Feed the prompt as written, without the chat wrapping.
-    pub raw: bool,
-    pub cpu: bool,
     pub device: Option<usize>,
-    pub max_tokens: usize,
     pub ctx: usize,
-    /// Print the token ids instead of streaming text only.
-    pub show_ids: bool,
-    /// Run the processor reference alongside the GPU and compare every step.
-    pub verify: bool,
     pub validate: bool,
     /// Target size of one weights segment in megabytes; None for the default. A testing knob:
     /// a small value spreads even a small model over many segments.
     pub segment_mb: Option<usize>,
     /// Measure and print where the GPU's time per token goes.
     pub profile: bool,
-    /// Print this many most likely tokens with their probabilities at every step (0 = off).
-    pub top: usize,
     /// The most prompt tokens to put through the layers together; None for the default,
     /// 1 to feed the prompt one token at a time.
     pub batch: Option<usize>,
@@ -44,11 +36,45 @@ pub struct RunOptions {
     pub exact: bool,
 }
 
-/// The ChatML wrapping the Qwen instruct models were trained with.
+pub struct RunOptions {
+    pub setup: Setup,
+    pub prompt: String,
+    /// Feed the prompt as written, without the chat wrapping.
+    pub raw: bool,
+    pub cpu: bool,
+    pub max_tokens: usize,
+    pub sampling: Sampling,
+    /// Print the token ids instead of streaming text only.
+    pub show_ids: bool,
+    /// Run the processor reference alongside the GPU and compare every step.
+    pub verify: bool,
+    /// Print this many most likely tokens with their probabilities at every step (0 = off).
+    pub top: usize,
+}
+
+// The ChatML wrapping the Qwen instruct models were trained with, in the pieces a conversation
+// is put together from.
+
+/// What a conversation starts with.
+pub const CHAT_START: &str = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
+/// What comes after an answer, before the next message.
+pub const CHAT_ANSWER_END: &str = "<|im_end|>\n";
+
+/// A user's message, up to where the model's answer begins.
+pub fn chat_message(user: &str) -> String {
+    format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n")
+}
+
+/// A conversation of a single message.
 pub fn chat_prompt(user: &str) -> String {
-    format!(
-        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
-    )
+    format!("{CHAT_START}{}", chat_message(user))
+}
+
+/// The tokens a model ends its answer with.
+pub fn stop_tokens(tokenizer: &Tokenizer) -> Vec<u32> {
+    let mut stop: Vec<u32> = tokenizer.eos.into_iter().collect();
+    stop.extend(["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tokenizer.id_of(t)));
+    stop
 }
 
 pub fn describe(cfg: &Config) -> String {
@@ -126,12 +152,13 @@ fn top_tokens(logits: &[f32], count: usize, tokenizer: &Tokenizer) -> String {
 }
 
 /// Prints text as soon as whole characters are available: one character can span several tokens.
-struct Stream {
+#[derive(Default)]
+pub struct Stream {
     pending: Vec<u8>,
 }
 
 impl Stream {
-    fn push(&mut self, bytes: &[u8]) {
+    pub fn push(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
         let valid = match std::str::from_utf8(&self.pending) {
             Ok(text) => text.len(),
@@ -146,9 +173,117 @@ impl Stream {
     }
 }
 
+/// Puts the model on the card and finds the kernels that suit the card best. The batch kernels
+/// are looked for as thoroughly as a prompt of `prompt_tokens` is worth, and here or never: the
+/// search writes into the context, so it has to come before the first token.
+pub fn open_engine(setup: &Setup, gguf: &Gguf, cfg: &Config, n_ctx: usize, prompt_tokens: usize) -> Res<GpuEngine> {
+    let gpu = Gpu::new(setup.validate)?;
+    let devices = gpu.devices()?;
+    let index = match setup.device {
+        Some(index) => index,
+        None => devices.iter().position(|d| d.usable()).ok_or("no usable Vulkan device")?,
+    };
+    let info = devices.get(index).ok_or_else(|| format!("there is no device {index}"))?;
+    eprintln!("device: [{index}] {} ({})", info.name, info.vendor());
+    let mut engine_opts = crate::engine::EngineOptions::default();
+    if let Some(mb) = setup.segment_mb {
+        engine_opts.segment_bytes = (mb as u64) << 20;
+    }
+    if let Some(batch) = setup.batch {
+        engine_opts.batch = batch;
+    }
+    engine_opts.gemm_variant = setup.batch_kernel;
+    engine_opts.exact = setup.exact;
+    let load_started = Instant::now();
+    let mut engine = GpuEngine::new(gpu, info, gguf, cfg, n_ctx, engine_opts)?;
+    eprintln!("weights on the device in {:.1} s", load_started.elapsed().as_secs_f64());
+    let tune_started = Instant::now();
+    let tuned = engine.tune_gemv()?;
+    eprintln!(
+        "matrix kernel tuned for this card in {:.2} s ({} matrix shapes)",
+        tune_started.elapsed().as_secs_f64(),
+        tuned.len()
+    );
+    if setup.profile {
+        for t in &tuned {
+            eprintln!(
+                "  {:<5} {:>7} x {:<6} {} row(s) at once, {:>2} threads each  {:>8.4} ms   (first guess, 1 row and {:>2} threads: {:>8.4} ms)",
+                t.format.name(),
+                t.rows,
+                t.cols,
+                t.at_once,
+                t.threads,
+                t.ms,
+                t.guess,
+                t.guess_ms
+            );
+            if let Some((threads, at_once, ms)) = t.pair {
+                eprintln!(
+                    "        gate and up together: {} row(s) of each at once, {:>2} threads each  {:>8.4} ms for both   ({})",
+                    at_once,
+                    threads,
+                    ms,
+                    if ms <= 2.0 * t.ms { "used" } else { "not used: apart is faster" }
+                );
+            }
+        }
+    }
+    let thorough = setup.tune || prompt_tokens >= crate::engine::TUNE_WORTH_TOKENS;
+    if engine.batch() > 0 && (thorough || prompt_tokens >= crate::engine::TUNE_QUICK_TOKENS) {
+        let tune_started = Instant::now();
+        let tuning = engine.tune_gemm(thorough)?;
+        let tuned = &tuning.shapes;
+        if !tuned.is_empty() {
+            eprintln!(
+                "batch kernel {} for this card in {:.2} s ({} matrix shapes, batches of {})",
+                if thorough { "tuned" } else { "chosen" },
+                tune_started.elapsed().as_secs_f64(),
+                tuned.len(),
+                engine.batch()
+            );
+        }
+        if setup.profile {
+            for t in tuned {
+                let tried: Vec<String> = t.tried.iter().map(|(v, ms)| format!("{} {ms:.3}", v.name())).collect();
+                let pieces: Vec<String> = t.tried_pieces.iter().map(|(p, ms)| format!("{p}: {ms:.3}")).collect();
+                let pieces = if pieces.is_empty() { String::new() } else { format!("; pieces {}", pieces.join(", ")) };
+                let v = t.variant;
+                let kernel = match v.kind {
+                    crate::engine::Kind::Blocks => format!("matrix blocks, tiles of {} tokens x {} rows", v.tokens, v.rows),
+                    crate::engine::Kind::Int8 => {
+                        format!("{:>2} tokens x {} rows per thread, inputs rounded to 8 bits", v.tokens, v.rows)
+                    }
+                    crate::engine::Kind::Float => {
+                        format!("{:>2} tokens x {} rows per thread, rows in {:>2} piece(s)", v.tokens, v.rows, t.pieces)
+                    }
+                };
+                eprintln!(
+                    "  {:<5} {:>7} x {:<6} {kernel}   (ms: {}{pieces})",
+                    t.format.name(),
+                    t.rows,
+                    t.cols,
+                    tried.join(", ")
+                );
+            }
+            if let Some(trial) = &tuning.trial {
+                eprintln!(
+                    "  the first {} layer(s) as a prompt runs them: {:.1} ms with the kernels chosen shape by shape, {:.1} ms with {}; the {} stay",
+                    trial.layers,
+                    trial.chosen_ms,
+                    trial.other_ms,
+                    trial.other,
+                    if trial.other_ms < trial.chosen_ms { "latter" } else { "former" }
+                );
+            }
+        }
+    }
+    Ok(engine)
+}
+
 pub fn run(opts: &RunOptions) -> Res<()> {
+    let mut sampler = Sampler::new(opts.sampling)?;
     let started = Instant::now();
-    let gguf = Gguf::open(&opts.model)?;
+    let gguf = Gguf::open(&opts.setup.model)?;
     let cfg = model::config(&gguf)?;
     let tokenizer = Tokenizer::load(&gguf)?;
     // the unpacked copy of the weights is only for the processor reference
@@ -161,121 +296,20 @@ pub fn run(opts: &RunOptions) -> Res<()> {
     if prompt.is_empty() {
         return Err("the prompt is empty".into());
     }
-    let n_ctx = opts.ctx.min(cfg.n_ctx_train);
+    let n_ctx = opts.setup.ctx.min(cfg.n_ctx_train);
     if prompt.len() + 1 > n_ctx {
         return Err(format!("the prompt has {} tokens, the context holds {n_ctx}", prompt.len()));
     }
-    let mut stop: Vec<u32> = tokenizer.eos.into_iter().collect();
-    stop.extend(["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tokenizer.id_of(t)));
+    let stop = stop_tokens(&tokenizer);
 
     let mut reference = weights.as_ref().map(|w| CpuEngine::new(&cfg, w, n_ctx));
-    let mut gpu_engine = if opts.cpu {
-        None
-    } else {
-        let gpu = Gpu::new(opts.validate)?;
-        let devices = gpu.devices()?;
-        let index = match opts.device {
-            Some(index) => index,
-            None => devices.iter().position(|d| d.usable()).ok_or("no usable Vulkan device")?,
-        };
-        let info = devices.get(index).ok_or_else(|| format!("there is no device {index}"))?;
-        eprintln!("device: [{index}] {} ({})", info.name, info.vendor());
-        let mut engine_opts = crate::engine::EngineOptions::default();
-        if let Some(mb) = opts.segment_mb {
-            engine_opts.segment_bytes = (mb as u64) << 20;
-        }
-        if let Some(batch) = opts.batch {
-            engine_opts.batch = batch;
-        }
-        engine_opts.gemm_variant = opts.batch_kernel;
-        engine_opts.exact = opts.exact;
-        let load_started = Instant::now();
-        let mut engine = crate::engine::GpuEngine::new(gpu, info, &gguf, &cfg, n_ctx, engine_opts)?;
-        eprintln!("weights on the device in {:.1} s", load_started.elapsed().as_secs_f64());
-        let tune_started = Instant::now();
-        let tuned = engine.tune_gemv()?;
-        eprintln!(
-            "matrix kernel tuned for this card in {:.2} s ({} matrix shapes)",
-            tune_started.elapsed().as_secs_f64(),
-            tuned.len()
-        );
-        if opts.profile {
-            for t in &tuned {
-                eprintln!(
-                    "  {:<5} {:>7} x {:<6} {} row(s) at once, {:>2} threads each  {:>8.4} ms   (first guess, 1 row and {:>2} threads: {:>8.4} ms)",
-                    t.format.name(),
-                    t.rows,
-                    t.cols,
-                    t.at_once,
-                    t.threads,
-                    t.ms,
-                    t.guess,
-                    t.guess_ms
-                );
-                if let Some((threads, at_once, ms)) = t.pair {
-                    eprintln!(
-                        "        gate and up together: {} row(s) of each at once, {:>2} threads each  {:>8.4} ms for both   ({})",
-                        at_once,
-                        threads,
-                        ms,
-                        if ms <= 2.0 * t.ms { "used" } else { "not used: apart is faster" }
-                    );
-                }
-            }
-        }
-        let thorough = opts.tune || prompt.len() >= crate::engine::TUNE_WORTH_TOKENS;
-        if engine.batch() > 0 && (thorough || prompt.len() >= crate::engine::TUNE_QUICK_TOKENS) {
-            let tune_started = Instant::now();
-            let tuning = engine.tune_gemm(thorough)?;
-            let tuned = &tuning.shapes;
-            if !tuned.is_empty() {
-                eprintln!(
-                    "batch kernel {} for this card in {:.2} s ({} matrix shapes, batches of {})",
-                    if thorough { "tuned" } else { "chosen" },
-                    tune_started.elapsed().as_secs_f64(),
-                    tuned.len(),
-                    engine.batch()
-                );
-            }
-            if opts.profile {
-                for t in tuned {
-                    let tried: Vec<String> = t.tried.iter().map(|(v, ms)| format!("{} {ms:.3}", v.name())).collect();
-                    let pieces: Vec<String> = t.tried_pieces.iter().map(|(p, ms)| format!("{p}: {ms:.3}")).collect();
-                    let pieces = if pieces.is_empty() { String::new() } else { format!("; pieces {}", pieces.join(", ")) };
-                    let v = t.variant;
-                    let kernel = match v.kind {
-                        crate::engine::Kind::Blocks => format!("matrix blocks, tiles of {} tokens x {} rows", v.tokens, v.rows),
-                        crate::engine::Kind::Int8 => {
-                            format!("{:>2} tokens x {} rows per thread, inputs rounded to 8 bits", v.tokens, v.rows)
-                        }
-                        crate::engine::Kind::Float => {
-                            format!("{:>2} tokens x {} rows per thread, rows in {:>2} piece(s)", v.tokens, v.rows, t.pieces)
-                        }
-                    };
-                    eprintln!(
-                        "  {:<5} {:>7} x {:<6} {kernel}   (ms: {}{pieces})",
-                        t.format.name(),
-                        t.rows,
-                        t.cols,
-                        tried.join(", ")
-                    );
-                }
-                if let Some(trial) = &tuning.trial {
-                    eprintln!(
-                        "  the first {} layer(s) as a prompt runs them: {:.1} ms with the kernels chosen shape by shape, {:.1} ms with {}; the {} stay",
-                        trial.layers,
-                        trial.chosen_ms,
-                        trial.other_ms,
-                        trial.other,
-                        if trial.other_ms < trial.chosen_ms { "latter" } else { "former" }
-                    );
-                }
-            }
-        }
-        Some(engine)
-    };
+    let mut gpu_engine =
+        if opts.cpu { None } else { Some(open_engine(&opts.setup, &gguf, &cfg, n_ctx, prompt.len())?) };
     if opts.cpu {
         eprintln!("device: processor (reference implementation)");
+    }
+    if let Some(how) = sampler.describe() {
+        eprintln!("sampling: {how}");
     }
 
     let mut worst_gap = 0f32;
@@ -311,7 +345,7 @@ pub fn run(opts: &RunOptions) -> Res<()> {
     let mut logits = feed(&prompt)?;
     let prompt_time = prompt_started.elapsed();
 
-    let mut stream = Stream { pending: Vec::new() };
+    let mut stream = Stream::default();
     let mut produced: Vec<u32> = Vec::new();
     let generation_started = Instant::now();
     let mut stopped_by = "the token limit";
@@ -320,7 +354,7 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         if opts.top > 0 {
             eprintln!("step {}: {}", produced.len(), top_tokens(scores, opts.top, &tokenizer));
         }
-        let next = argmax(scores);
+        let next = sampler.pick(scores);
         if stop.contains(&next) {
             stopped_by = "the model's end-of-turn token";
             break;
@@ -352,7 +386,7 @@ pub fn run(opts: &RunOptions) -> Res<()> {
         generation_time.as_secs_f64(),
         produced.len() as f64 / generation_time.as_secs_f64().max(1e-9),
     );
-    if opts.profile {
+    if opts.setup.profile {
         if let Some(engine) = gpu_engine.as_mut() {
             let print = |report: &crate::engine::ProfileReport, repeats: usize| {
                 let sum: f64 = report.stages.iter().map(|(_, ms)| ms).sum();
