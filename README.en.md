@@ -49,7 +49,7 @@ The code has not run on an AMD card yet.
   of to every weight. One instruction of the card multiplies four pairs of such numbers and
   adds up the products. On Intel integrated graphics the prompt became 2.7 times faster on the
   7B and 2.3 times on the 0.5B. The price of that speed is the rounding of the inputs: token
-  scores differ from the reference by up to 0.56 (up to 0.03 with matrix blocks). Where two
+  scores differ from the reference by up to 1.2 (up to 0.03 with matrix blocks). Where two
   tokens are nearly even, the choice can change: on one of the texts tried, the 0.5B changed
   it at 3 steps of 17. llama.cpp rounds the inputs to 8 bits the same way (its `mul_mmq`
   shaders). If a card multiplies only signed by unsigned bytes in hardware (a case llama.cpp
@@ -180,7 +180,10 @@ scores differ by up to 0.03 (0.013 on the 7B); on prompts of 542 and 1588 tokens
 chosen token changed. With the 8-bit kernel they differ by up to 0.53 on the 7B and 0.56 on
 the 0.5B (a prompt of 542 tokens and 16–24 generated), and there not one chosen token
 changed. On another text, of 522 tokens, the 0.5B changed its choice at 3 steps of 17 with the
-same largest difference of 0.56; the exact path matched the reference fully on that text.
+same largest difference of 0.56; the exact path matched the reference fully on that text. The
+largest difference was found on a short text of 147 tokens with the 0.5B: 1.21 on Intel
+integrated graphics with the usual choice of kernels, and 1.08 on the RTX 5080 with the 8-bit
+kernel on every matrix; every chosen token was the same there.
 
 The chat is checked against `ofa run --raw --exact` on the whole text of the same conversation:
 on the 0.5B, on both cards, with `--exact` and the likeliest token, every answer of three

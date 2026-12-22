@@ -440,7 +440,7 @@ const INT8_QUICK_ALSO: Variant = Variant::int8(16, 1);
 const ROUNDING_CLEARLY_FASTER: f64 = 0.9;
 /// The 8-bit kernel replaces matrix blocks only when it takes less than this much of their
 /// time: it rounds the inputs more coarsely. On Qwen2.5 0.5B and 7B the token scores of a
-/// prompt moved from the exact ones by up to 0.56 with it, and by up to 0.03 with matrix blocks.
+/// prompt moved from the exact ones by up to 1.2 with it, and by up to 0.03 with matrix blocks.
 const INT8_CLEARLY_FASTER: f64 = 0.75;
 /// Tiles are tried from the largest down, and a smaller one replaces a larger only when it
 /// takes less than this much of its time. On a GeForce RTX 5080 the smallest and the largest

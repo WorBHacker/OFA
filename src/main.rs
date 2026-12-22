@@ -64,7 +64,7 @@ options:
   --batch <n>          prompt tokens that go through the layers together, default 256;
                        1 feeds the prompt one token at a time (run, chat)
   --tune               search for the fastest batch kernel on this card before the prompt,
-                       instead of the quick choice between two; done unasked for prompts of
+                       instead of the quick choice between a few; done unasked for prompts of
                        4096 tokens and more, where it pays (run, chat)
   --batch-kernel <t>x<r>  use this batch kernel for every matrix: t tokens (4, 8, 16, 32) by
                        r rows (1, 2, 4) per thread, e.g. 16x2; the same with the inputs rounded
