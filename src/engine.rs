@@ -95,8 +95,9 @@ const GEMM_MAX_TOKENS: usize = 32;
 
 /// The sizes of gemm_blocks.comp, which multiplies with the card's matrix blocks: (tokens, rows)
 /// of the tile one workgroup computes. BLOCK_VARIANTS in build.rs gives each its threads and
-/// what a subgroup of them takes.
-pub const BLOCK_VARIANTS: [(u32, u32); 4] = [(64, 128), (32, 128), (64, 64), (32, 64)];
+/// what a subgroup of them takes. From the largest down; of two as large, the one of more
+/// tokens first: it reads and unpacks the weights fewer times for a batch.
+pub const BLOCK_VARIANTS: [(u32, u32); 4] = [(64, 128), (64, 64), (32, 128), (32, 64)];
 
 /// Which shader multiplies a matrix by a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,9 +434,6 @@ const GEMM_MODEST: Variant = Variant::float(8, 1);
 /// down matrices of the 7B.
 const INT8_QUICK_ALSO: Variant = Variant::int8(16, 1);
 
-/// The matrix-block variants the quick form of `GpuEngine::tune_gemm` times: the largest
-/// tile and the smallest. The thorough form times them all.
-const BLOCK_QUICK: [Variant; 2] = [Variant::blocks(64, 128), Variant::blocks(32, 64)];
 /// A kernel that rounds (matrix blocks, the weights and the inputs to 16-bit floats; the 8-bit
 /// kernel, the inputs to 8-bit integers) replaces an exact one only when it takes less than
 /// this much of the exact one's time.
@@ -556,14 +554,64 @@ pub struct BatchTuning {
 }
 
 /// The first layers of the model run for a full batch, as a prompt runs them, with the
-/// kernels chosen shape by shape and with another choice: the quick form's when the search
-/// was thorough, the largest tiles of matrix blocks when it was quick.
+/// kernels a thorough search chose shape by shape and with another choice, the quick form's.
 pub struct LayerTrial {
     pub layers: usize,
     pub chosen_ms: f64,
     pub other_ms: f64,
     /// What the other choice was, in words.
     pub other: &'static str,
+}
+
+/// Two choices of batch kernels that take turns at the first full batches of a prompt long
+/// enough for all of them; the one that took less time stays. The work has to be done anyway,
+/// and nothing shorter ranks tiles of matrix blocks reliably: on a GeForce RTX 5080 tiles of 32
+/// tokens by 64 rows were the fastest for most matrices of a 7B model timed alone and level with
+/// larger ones over its first 6 layers, while whole batches with them took 12% longer.
+struct Contest {
+    /// The kernel and the number of dispatches of every matrix of the layers, in the order of
+    /// `GpuEngine::for_each_layer_matrix`: as chosen shape by shape, and with the largest tile
+    /// wherever a tile was chosen.
+    sides: [Vec<(Variant, u32)>; 2],
+    largest: Variant,
+    /// Milliseconds of the batches run so far, in the order of `TURNS`.
+    ms: Vec<f64>,
+}
+
+impl Contest {
+    /// Whose turn each batch is. A batch takes longer the further into the context it is, and
+    /// in this order that weighs on both sides alike.
+    const TURNS: [usize; 4] = [0, 1, 1, 0];
+
+    /// None when both sides would be the same.
+    fn new(chosen: Vec<(Variant, u32)>, largest: Variant) -> Option<Self> {
+        let other: Vec<_> = chosen.iter().map(|k| if k.0.kind == Kind::Blocks { (largest, 1) } else { *k }).collect();
+        (other != chosen).then(|| Self { sides: [chosen, other], largest, ms: Vec::new() })
+    }
+
+    /// The side the next batch goes to; None once every turn is over.
+    fn turn(&self) -> Option<usize> {
+        Self::TURNS.get(self.ms.len()).copied()
+    }
+
+    /// Milliseconds of all the batches of a side.
+    fn total(&self, side: usize) -> f64 {
+        self.ms.iter().zip(Self::TURNS).filter(|(_, turn)| *turn == side).map(|(ms, _)| ms).sum()
+    }
+
+    fn winner(&self) -> usize {
+        usize::from(self.total(1) < self.total(0))
+    }
+}
+
+/// What came of comparing two choices of batch kernels on a prompt's own batches.
+pub struct ContestResult {
+    /// Tokens of the prompt each choice went over.
+    pub tokens: usize,
+    pub chosen_ms: f64,
+    /// With tiles of `largest` wherever tiles of matrix blocks were chosen.
+    pub largest_ms: f64,
+    pub largest: Variant,
 }
 
 /// Of two variants of gemm.comp (or of gemm_int8.comp) and their times, the one that takes
@@ -616,6 +664,18 @@ fn quick_size(kind: Kind, timed: &mut Timer) -> Res<(Variant, f64)> {
         }
     }
     Ok(fastest.expect("there is a size to try"))
+}
+
+/// The tiles of matrix blocks the quick form of `GpuEngine::tune_gemm` times, out of all those
+/// the card runs, which come from the largest down: the largest and the smallest where the card
+/// runs even the largest of `BLOCK_VARIANTS`, and every one of them where it does not. AMD's
+/// driver for Windows gives a workgroup 32 KB of shared memory and the largest tile takes 47;
+/// which of the others suits such a card best has to be measured there.
+fn quick_tiles(tiles: &[Variant]) -> Vec<Variant> {
+    match tiles {
+        [first, .., last] if (first.tokens, first.rows) == BLOCK_VARIANTS[0] => vec![*first, *last],
+        _ => tiles.to_vec(),
+    }
 }
 
 /// Of some tiles of matrix blocks, the first, unless a later one is clearly faster.
@@ -900,6 +960,9 @@ pub struct GpuEngine {
     attn_tokens: usize,
     /// Milliseconds per token the last batch took, to decide how the next one is submitted.
     batch_ms_per_token: Option<f64>,
+    /// Two choices of batch kernels to compare on the batches of a long enough prompt, or
+    /// already compared.
+    contest: Option<Contest>,
     /// Weight segments first, then params, state, cache and the readback buffer.
     buffers: Vec<Buffer>,
     n_segments: usize,
@@ -1135,6 +1198,7 @@ impl GpuEngine {
             gemm_forced: opts.gemm_variant,
             attn_tokens,
             batch_ms_per_token: None,
+            contest: None,
             buffers: Vec::new(),
             n_segments,
             readback: std::ptr::null(),
@@ -1482,20 +1546,20 @@ impl GpuEngine {
     /// the number of dispatches, doubling while it helps.
     ///
     /// Where the card has matrix blocks and the caller did not ask for exact arithmetic, the
-    /// kernels of gemm_blocks.comp are timed too, two of them in the quick form and all in the
-    /// thorough one; where it has the 8-bit dot product, gemm_int8.comp's, the same two sizes
-    /// as gemm.comp's and `INT8_QUICK_ALSO` in the quick form and the same search as
-    /// gemm.comp's in the thorough one. The faster of
-    /// the two kinds that round (matrix blocks unless the 8-bit kernel is clearly faster)
-    /// replaces the exact choice when it is clearly faster.
+    /// kernels of gemm_blocks.comp are timed too, those of `quick_tiles` in the quick form and
+    /// all in the thorough one; where it has the 8-bit dot product, gemm_int8.comp's, the same
+    /// two sizes as gemm.comp's and `INT8_QUICK_ALSO` in the quick form and the same search as
+    /// gemm.comp's in the thorough one. The faster of the two kinds that round (matrix blocks
+    /// unless the 8-bit kernel is clearly faster) replaces the exact choice when it is clearly
+    /// faster.
     ///
     /// A product timed alone is not the whole truth: on a GeForce RTX 5080 the variants of 16
     /// and of 32 tokens came out level that way for the largest matrices, and a batch with the
     /// larger one took 7% longer in one submission and 40% longer in 56. So near ties go one
-    /// set way (the smaller variant of gemm.comp, the larger tile of gemm_blocks.comp), and the
-    /// kernels chosen shape by shape then run the first layers as a prompt runs them against
-    /// another choice, the faster of the two staying: against the quick form's choice when the
-    /// search was thorough, against the largest tiles everywhere when it was quick.
+    /// set way (the smaller variant of gemm.comp, the larger tile of gemm_blocks.comp), and
+    /// after a thorough search the kernels chosen shape by shape run the first layers as a
+    /// prompt runs them against the quick form's choice, the faster of the two staying. Tiles of
+    /// matrix blocks are then compared with the largest one on the prompt itself (`Contest`).
     ///
     /// Runs on the real weights before a prompt is fed; the scratch vectors and the cache
     /// entries it writes are overwritten by the first batch. On a slow card one run of a product
@@ -1604,10 +1668,10 @@ impl GpuEngine {
             let quick: Choice = (quick.0, 1, quick.1);
             let searched = searched.unwrap_or(quick);
             // the kernels that round, where the card has them and they are allowed: tiles of
-            // matrix blocks, two in the quick form and all in the thorough one; and the 8-bit
-            // kernel, its quick choice or its search
-            let quick_tiles: Vec<Variant> = BLOCK_QUICK.into_iter().filter(|v| has(*v)).collect();
+            // matrix blocks (`quick_tiles` in the quick form, all in the thorough one) and the
+            // 8-bit kernel, its quick choice or its search
             let tiles: Vec<Variant> = BLOCK_VARIANTS.map(|(t, r)| Variant::blocks(t, r)).into_iter().filter(|v| has(*v)).collect();
+            let quick_tiles = quick_tiles(&tiles);
             let int8 = has(GEMM_GUESS.as_kind(Kind::Int8));
             let or_rounding = |exact: Choice, rounding: Option<(Variant, f64)>| match rounding {
                 Some((variant, ms)) if ms < exact.2 * ROUNDING_CLEARLY_FASTER => (variant, 1, ms),
@@ -1621,13 +1685,7 @@ impl GpuEngine {
             } else {
                 quick
             };
-            // what the choice is tried against on whole layers: the quick choice for the
-            // thorough form; for the quick form, the largest tile wherever tiles won
-            let other = match (thorough, fastest_tile(&quick_tiles[..quick_tiles.len().min(1)], &mut timed)?) {
-                (false, Some(largest)) if quick.0.kind == Kind::Blocks => (largest.0, 1, largest.1),
-                _ => quick,
-            };
-            choices.push((chosen, other));
+            choices.push((chosen, quick));
             tuned.push(TunedBatchShape {
                 format: shape.ty,
                 rows: shape.rows,
@@ -1686,15 +1744,40 @@ impl GpuEngine {
                     (shape.variant, shape.pieces) = (other.0, other.1);
                 }
             }
-            let other = if thorough { "the quick choice" } else { "the largest tiles" };
-            trial = Some(LayerTrial { layers, chosen_ms, other_ms, other });
+            trial = Some(LayerTrial { layers, chosen_ms, other_ms, other: "the quick choice" });
         }
         // a first idea of how long a batch takes, for `feed` to size its submissions by
         let kept_other = trial.as_ref().is_some_and(|t| t.other_ms < t.chosen_ms);
         if let (None, Some(products)) = (self.batch_ms_per_token, if kept_other { other_products } else { products }) {
             self.batch_ms_per_token = Some(products * BATCH_OVER_PRODUCTS / self.batch as f64);
         }
+        let mut kernels = Vec::new();
+        self.for_each_layer_matrix(|mat| kernels.push((mat.variant, mat.pieces)));
+        let tiles = BLOCK_VARIANTS.map(|(t, r)| Variant::blocks(t, r));
+        let largest = tiles.into_iter().find(|tile| self.p_gemm.iter().any(|(_, v, _)| v == tile));
+        self.contest = largest.and_then(|tile| Contest::new(kernels, tile));
         Ok(BatchTuning { shapes: tuned, trial })
+    }
+
+    /// How the kernels compared on a prompt came out, once one was long enough for it.
+    pub fn contest_result(&self) -> Option<ContestResult> {
+        let contest = self.contest.as_ref().filter(|c| c.turn().is_none())?;
+        Some(ContestResult {
+            tokens: Contest::TURNS.len() / 2 * self.batch,
+            chosen_ms: contest.total(0),
+            largest_ms: contest.total(1),
+            largest: contest.largest,
+        })
+    }
+
+    /// Gives every matrix of the layers its batch kernel and number of dispatches.
+    fn use_kernels(&mut self, kernels: &[(Variant, u32)]) {
+        let mut kernels = kernels.iter();
+        self.for_each_layer_matrix(|mat| {
+            if let Some(kernel) = kernels.next() {
+                (mat.variant, mat.pieces) = *kernel;
+            }
+        });
     }
 
     fn gemv_pipeline(&self, ty: TensorType, at_once: u32, pair: bool) -> usize {
@@ -1918,6 +2001,8 @@ impl GpuEngine {
         if let Some(token) = tokens.iter().find(|t| **t as usize >= self.cfg.n_vocab) {
             return Err(format!("token {token} is outside the vocabulary"));
         }
+        // kernels still to be compared take turns at the first batches, when all of those are full
+        let mut contest = self.contest.take_if(|c| c.turn().is_some() && tokens.len() >= Contest::TURNS.len() * self.batch);
         let mut logits = None;
         let mut rest = tokens;
         while !rest.is_empty() {
@@ -1926,14 +2011,24 @@ impl GpuEngine {
             if now.len() == 1 {
                 logits = self.step(now[0], want)?;
             } else {
+                if let Some((contest, side)) = contest.as_ref().and_then(|c| Some((c, c.turn()?))) {
+                    self.use_kernels(&contest.sides[side]);
+                }
                 let work = self.build_batch(now, want);
                 // a card of unknown speed gets the batch in the smallest parts
                 let parts = match self.batch_ms_per_token {
                     Some(ms) => (ms * now.len() as f64 / SUBMISSION_MS).ceil().max(1.0) as usize,
                     None => usize::MAX,
                 };
-                let elapsed = self.submit(&work, want, parts)?;
-                self.batch_ms_per_token = Some(elapsed.as_secs_f64() * 1e3 / now.len() as f64);
+                let ms = self.submit(&work, want, parts)?.as_secs_f64() * 1e3;
+                self.batch_ms_per_token = Some(ms / now.len() as f64);
+                if let Some(running) = contest.as_mut() {
+                    running.ms.push(ms);
+                    if running.turn().is_none() {
+                        self.use_kernels(&running.sides[running.winner()]);
+                        self.contest = contest.take();
+                    }
+                }
                 self.pos += now.len();
                 logits = want.then(|| self.read_logits());
             }
@@ -2400,6 +2495,44 @@ mod tests {
         let mut partial = matrix_device(32, 32, 32);
         partial.feat.full_subgroups = false;
         assert!(!variant_fits(tile, &partial));
+    }
+
+    #[test]
+    fn a_card_too_small_for_the_largest_tile_has_all_the_others_tried() {
+        let tried = |shared_bytes: u32| {
+            let mut info = matrix_device(64, 32, 64);
+            info.max_shared_memory_bytes = shared_bytes;
+            let tiles = BLOCK_VARIANTS.map(|(t, r)| Variant::blocks(t, r));
+            let tiles: Vec<_> = tiles.into_iter().filter(|v| variant_fits(*v, &info)).collect();
+            quick_tiles(&tiles).iter().map(Variant::name).collect::<Vec<_>>()
+        };
+        // a GeForce RTX 5080, and a Radeon on Windows
+        assert_eq!(tried(49152), ["64x128", "32x64"]);
+        assert_eq!(tried(32768), ["64x64", "32x128", "32x64"]);
+        assert_eq!(tried(16384), ["32x64"]);
+        assert!(tried(8192).is_empty());
+    }
+
+    #[test]
+    fn choices_of_batch_kernels_are_compared_over_four_batches() {
+        let (small, large, exact) = (Variant::blocks(32, 64), Variant::blocks(64, 64), Variant::float(8, 2));
+        assert!(Contest::new(vec![(large, 1), (exact, 2)], large).is_none(), "nothing to compare");
+        let run = |ms: [f64; 4]| {
+            let mut contest = Contest::new(vec![(small, 1), (exact, 2)], large).expect("the sides differ");
+            assert_eq!(contest.sides[1], [(large, 1), (exact, 2)], "only tiles give way to the largest");
+            let mut turns = Vec::new();
+            for ms in ms {
+                turns.push(contest.turn().expect("a turn is left"));
+                contest.ms.push(ms);
+            }
+            assert_eq!(turns, [0, 1, 1, 0]);
+            assert_eq!(contest.turn(), None);
+            contest.winner()
+        };
+        assert_eq!(run([10.0, 9.0, 9.5, 11.5]), 1);
+        assert_eq!(run([10.0, 12.0, 12.5, 11.5]), 0);
+        // batches that only take longer the further they are: level, and the choice stays
+        assert_eq!(run([10.0, 11.0, 12.0, 13.0]), 0);
     }
 
     #[test]

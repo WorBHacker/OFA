@@ -71,13 +71,18 @@ The code has not run on an AMD card yet.
   numbers of threads per row (1 to 64) and of rows per thread (1, 2, 4) and keeps the fastest
   for this card. It takes 0.6–1.1 s on an RTX 5080 and 1.5–3.5 s on Intel integrated
   graphics. For the batch kernel the engine times
-  a few variants before the prompt (two plain ones; where there are matrix blocks, two on
-  them; where there is an 8-bit dot product, three 8-bit ones) and keeps the fastest: 0.1–1.8 s.
+  a few variants before the prompt (two plain ones; where there are matrix blocks, the largest
+  tile and the smallest, or all the others where the card has no memory for the largest, as
+  AMD's cards on Windows; where there is an 8-bit dot product, three 8-bit ones) and keeps the
+  fastest: 0.1–1.8 s.
   The full search (how many tokens and rows one thread of the plain and of the 8-bit kernel
   takes, how many parts long rows are split into, what size the tiles of matrix blocks are)
   runs with `--tune` or for prompts of 4096 tokens and more. Timing one product
-  alone does not always show how a kernel behaves inside a batch, so the choice is checked
-  on the first layers of the model, run the way a prompt runs them. The full search costs as
+  alone does not always show how a kernel behaves inside a batch, so the
+  result of the full search is checked on the first layers of the model, and the tiles of
+  matrix blocks chosen are checked on the prompt itself: when it has at least four full
+  batches (1024 tokens), they take turns with the largest tile, and the faster of the two does
+  the rest. The full search costs as
   much as one to several batches, and on the two cards it was tried on it gained 1 to 9%.
 - `ofa check` — verifies the unpacking of every weight format on every device, for every
   kernel: one token at a time (and the paired one, for gate and up), batched, batched on

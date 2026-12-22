@@ -388,6 +388,17 @@ pub fn run(opts: &RunOptions) -> Res<()> {
     );
     if opts.setup.profile {
         if let Some(engine) = gpu_engine.as_mut() {
+            if let Some(contest) = engine.contest_result() {
+                eprintln!(
+                    "batch kernels compared on the prompt, {} tokens each: {:.1} ms as chosen shape by shape, {:.1} ms with tiles \
+                     of {} wherever tiles were chosen; the {} stay",
+                    contest.tokens,
+                    contest.chosen_ms,
+                    contest.largest_ms,
+                    contest.largest.name(),
+                    if contest.largest_ms < contest.chosen_ms { "latter" } else { "former" }
+                );
+            }
             let print = |report: &crate::engine::ProfileReport, repeats: usize| {
                 let sum: f64 = report.stages.iter().map(|(_, ms)| ms).sum();
                 let what = if report.tokens == 1 {
